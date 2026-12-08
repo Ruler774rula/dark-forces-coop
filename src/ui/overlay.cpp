@@ -46,9 +46,17 @@ using SdlWarpMouseInWindow = void (*)(void*, int, int);
 using SdlGetRelativeMouseState = std::uint32_t (*)(int*, int*);
 using SdlGetMouseState = std::uint32_t (*)(int*, int*);
 constexpr std::size_t kPresentIndex = 8, kResizeIndex = 13;
-constexpr ImVec4 kAmber{1.0f, 0.73f, 0.30f, 1.0f};
-constexpr ImVec4 kCyan{0.29f, 0.83f, 0.89f, 1.0f};
-constexpr ImVec4 kGreen{0.49f, 0.84f, 0.55f, 1.0f};
+constexpr ImVec4 kAmber{1.0f, 0.80f, 0.28f, 1.0f};
+constexpr ImVec4 kCyan{0.42f, 0.94f, 0.48f, 1.0f};
+constexpr ImVec4 kGreen{0.25f, 0.94f, 0.28f, 1.0f};
+constexpr ImVec4 kMutedGreen{0.58f, 0.68f, 0.58f, 1.0f};
+constexpr ImU32 kNativeGreenBar = IM_COL32(0, 142, 0, 255);
+constexpr ImU32 kNativeGreenBg = IM_COL32(0, 31, 0, 255);
+constexpr ImU32 kNativeGreenInset = IM_COL32(0, 21, 0, 232);
+constexpr ImU32 kNativeGreenBorder = IM_COL32(22, 122, 28, 200);
+constexpr ImU32 kNativeMutedText = IM_COL32(138, 144, 138, 255);
+constexpr ImU32 kNativeWhite = IM_COL32(255, 255, 255, 255);
+constexpr ImU32 kNativeShadow = IM_COL32(0, 0, 0, 240);
 constexpr std::array kCharacters{
     "Comando", "Crix Madine", "Boba Fett", "Soldado de asalto",
     "Oficial imperial", "Ree-Yees", "Bossk", "Guardia gamorreano"
@@ -129,23 +137,59 @@ ImVec4 color(net::Color bytes) {
 void theme() {
     ImGui::StyleColorsDark();
     auto& style = ImGui::GetStyle();
-    style.WindowRounding = 7;
-    style.FrameRounding = 4;
-    style.TabRounding = 4;
-    style.WindowPadding = {14, 14};
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = 2.0f;
+    style.FrameRounding = 2.0f;
+    style.PopupRounding = 0.0f;
+    style.TabRounding = 2.0f;
+    style.ScrollbarRounding = 2.0f;
+    style.GrabRounding = 2.0f;
+    style.WindowBorderSize = 1.0f;
+    style.ChildBorderSize = 1.0f;
+    style.FrameBorderSize = 1.0f;
+    style.PopupBorderSize = 1.0f;
+    style.WindowPadding = {12, 10};
+    style.FramePadding = {8, 5};
     style.ItemSpacing = {9, 7};
-    style.Colors[ImGuiCol_WindowBg] = {0.055f, 0.063f, 0.073f, 0.97f};
-    style.Colors[ImGuiCol_ChildBg] = {0.08f, 0.09f, 0.10f, 1.0f};
-    style.Colors[ImGuiCol_TitleBgActive] = {0.19f, 0.14f, 0.075f, 1.0f};
-    style.Colors[ImGuiCol_Header] = {0.27f, 0.21f, 0.11f, 1.0f};
-    style.Colors[ImGuiCol_HeaderHovered] = {0.34f, 0.25f, 0.12f, 1.0f};
-    style.Colors[ImGuiCol_CheckMark] = kCyan;
-    style.Colors[ImGuiCol_SliderGrab] = kAmber;
-    style.Colors[ImGuiCol_Button] = {0.15f, 0.23f, 0.27f, 1.0f};
-    style.Colors[ImGuiCol_ButtonHovered] = {0.19f, 0.35f, 0.39f, 1.0f};
-    style.Colors[ImGuiCol_ButtonActive] = {0.19f, 0.42f, 0.46f, 1.0f};
-    style.Colors[ImGuiCol_TabSelected] = {0.26f, 0.20f, 0.10f, 1.0f};
-    style.Colors[ImGuiCol_TabHovered] = {0.34f, 0.25f, 0.12f, 1.0f};
+
+    // Authentic Dark Forces Remaster phosphor-green datapad + gunmetal palette.
+    style.Colors[ImGuiCol_Text] = {0.94f, 0.98f, 0.94f, 1.0f};
+    style.Colors[ImGuiCol_TextDisabled] = {0.50f, 0.62f, 0.50f, 1.0f};
+    style.Colors[ImGuiCol_WindowBg] = {0.000f, 0.122f, 0.000f, 0.96f};
+    style.Colors[ImGuiCol_ChildBg] = {0.000f, 0.086f, 0.000f, 0.88f};
+    style.Colors[ImGuiCol_PopupBg] = {0.000f, 0.125f, 0.000f, 0.98f};
+    style.Colors[ImGuiCol_Border] = {0.09f, 0.45f, 0.11f, 0.82f};
+    style.Colors[ImGuiCol_BorderShadow] = {0.0f, 0.0f, 0.0f, 0.45f};
+    style.Colors[ImGuiCol_FrameBg] = {0.000f, 0.068f, 0.000f, 0.95f};
+    style.Colors[ImGuiCol_FrameBgHovered] = {0.000f, 0.240f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_FrameBgActive] = {0.000f, 0.360f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_TitleBg] = {0.16f, 0.18f, 0.22f, 1.0f};
+    style.Colors[ImGuiCol_TitleBgActive] = {0.21f, 0.24f, 0.29f, 1.0f};
+    style.Colors[ImGuiCol_TitleBgCollapsed] = {0.13f, 0.15f, 0.18f, 0.90f};
+    style.Colors[ImGuiCol_ScrollbarBg] = {0.08f, 0.10f, 0.12f, 0.92f};
+    style.Colors[ImGuiCol_ScrollbarGrab] = {0.000f, 0.360f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_ScrollbarGrabHovered] = {0.000f, 0.557f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_ScrollbarGrabActive] = {0.080f, 0.680f, 0.100f, 1.0f};
+    style.Colors[ImGuiCol_CheckMark] = {0.28f, 0.96f, 0.30f, 1.0f};
+    style.Colors[ImGuiCol_SliderGrab] = {0.000f, 0.557f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_SliderGrabActive] = {0.20f, 0.85f, 0.22f, 1.0f};
+    style.Colors[ImGuiCol_Button] = {0.000f, 0.235f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_ButtonHovered] = {0.000f, 0.557f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_ButtonActive] = {0.000f, 0.420f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_Header] = {0.000f, 0.380f, 0.000f, 0.92f};
+    style.Colors[ImGuiCol_HeaderHovered] = {0.000f, 0.557f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_HeaderActive] = {0.000f, 0.480f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_Separator] = {0.09f, 0.48f, 0.12f, 0.78f};
+    style.Colors[ImGuiCol_Tab] = {0.000f, 0.185f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_TabHovered] = {0.000f, 0.557f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_TabSelected] = {0.000f, 0.450f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_TableHeaderBg] = {0.000f, 0.215f, 0.000f, 1.0f};
+    style.Colors[ImGuiCol_TableBorderStrong] = {0.09f, 0.48f, 0.12f, 0.85f};
+    style.Colors[ImGuiCol_TableBorderLight] = {0.06f, 0.34f, 0.08f, 0.65f};
+    style.Colors[ImGuiCol_TableRowBg] = {0.000f, 0.085f, 0.000f, 0.40f};
+    style.Colors[ImGuiCol_TableRowBgAlt] = {0.000f, 0.155f, 0.000f, 0.58f};
+    style.Colors[ImGuiCol_TextSelectedBg] = {0.000f, 0.557f, 0.000f, 0.65f};
+    style.Colors[ImGuiCol_NavHighlight] = {0.000f, 0.650f, 0.000f, 1.0f};
 }
 } // namespace
 
@@ -474,7 +518,8 @@ private:
             if (self->captureMouse_.load() && mouse) return 0;
             if (self->menuVisible()) {
                 if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    SetCursor(self->customCursorReady_.load(std::memory_order_acquire)
+                                  ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
                     return TRUE;
                 }
                 if (msg == WM_INPUT || keyboard || mouse) {
@@ -820,6 +865,15 @@ private:
             if (playing || forceChat_) cornerChat(view);
             if (showMenuFallback_) menuFallback();
         }
+        if (screen != OverlayScreen::None && assets.cursor.view) {
+            const auto mousePos = ImGui::GetMousePos();
+            if (mousePos.x > -1000.0f && mousePos.y > -1000.0f) {
+                const float cw = static_cast<float>(assets.cursor.width);
+                const float ch = static_cast<float>(assets.cursor.height);
+                ImGui::GetForegroundDrawList()->AddImage(textureId(assets.cursor), mousePos,
+                                                         {mousePos.x + cw, mousePos.y + ch});
+            }
+        }
         captureMouse_ = fallbackHovered_;
         wasChatOpen_ = chatOpen_.load();
     }
@@ -868,7 +922,8 @@ private:
         if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, w, l)) return TRUE;
         if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
             if (auto* self = active_.load(std::memory_order_acquire); self && self->menuVisible()) {
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                SetCursor(self->customCursorReady_.load(std::memory_order_acquire)
+                              ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
                 return TRUE;
             }
         }
@@ -1062,7 +1117,9 @@ private:
                 }
             }
 
-            ImGui::GetIO().MouseDrawCursor = show;
+            const bool hasJediCursor = assets.cursor.view != nullptr;
+            customCursorReady_.store(hasJediCursor, std::memory_order_release);
+            ImGui::GetIO().MouseDrawCursor = show && !hasJediCursor;
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
@@ -1131,7 +1188,9 @@ private:
         ImGui::SetCurrentContext(imgui_);
         pollControlFile();
         const auto visible = menuVisible();
-        ImGui::GetIO().MouseDrawCursor = visible;
+        const bool hasJediCursor = nativeAssets_.cursor.view != nullptr;
+        customCursorReady_.store(hasJediCursor, std::memory_order_release);
+        ImGui::GetIO().MouseDrawCursor = visible && !hasJediCursor;
         for (const auto& event : messages_.drain()) {
             if (event.window == desc.OutputWindow) {
                 ImGui_ImplWin32_WndProcHandler(event.window, event.message, event.wParam, event.lParam);
@@ -1299,7 +1358,9 @@ private:
             if (atBottom) ImGui::SetScrollHereY(1);
         }
         ImGui::EndChild();
-        if (ImGui::InputText("Mensaje", chat_, sizeof(chat_), ImGuiInputTextFlags_EnterReturnsTrue) &&
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputTextWithHint("##session_chat", "Escribe un mensaje · Enter para enviar", chat_, sizeof(chat_),
+                                     ImGuiInputTextFlags_EnterReturnsTrue) &&
             chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
             chat_[0] = 0;
             ImGui::SetKeyboardFocusHere(-1);
@@ -1307,18 +1368,115 @@ private:
     }
 
 
-    void groupTitle(const char* label) {
-        ImGui::TextColored(kAmber, "%s", label);
-        const auto min = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddLine(min, {min.x + ImGui::GetContentRegionAvail().x, min.y},
-                                           IM_COL32(164, 125, 68, 105));
-        ImGui::Dummy({0, 3});
+    static void drawShadowText(ImDrawList& draw, ImFont* font, float size, ImVec2 pos, ImU32 col,
+                               const char* text, float shadow = 2.0f) {
+        if (!text || !*text) return;
+        draw.AddText(font, size, {pos.x + shadow, pos.y + shadow}, kNativeShadow, text);
+        draw.AddText(font, size, pos, col, text);
     }
 
-    bool primary(const char* label, ImVec2 size = {0, 39}) {
-        ImGui::PushStyleColor(ImGuiCol_Button, {0.44f, 0.30f, 0.12f, 1});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.57f, 0.39f, 0.15f, 1});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.33f, 0.23f, 0.09f, 1});
+    static const GameTexture* rebelIcon(const GameAssets& assets, bool small) {
+        const auto& frames = small ? assets.smallRebelCursor : assets.rebelCursor;
+        const auto idx = static_cast<std::size_t>(std::max(0.0, ImGui::GetTime()) * 14.0) % frames.size();
+        if (frames[idx].view) return &frames[idx];
+        for (const auto& f : frames) if (f.view) return &f;
+        return nullptr;
+    }
+
+    void groupTitle(const char* label, const GameAssets* assets = nullptr) {
+        auto& draw = *ImGui::GetWindowDrawList();
+        if (assets) {
+            if (const auto* crest = rebelIcon(*assets, true)) {
+                const auto p = ImGui::GetCursorScreenPos();
+                const float iconSz = 18.0f;
+                draw.AddImage(textureId(*crest), {p.x, p.y + 2.0f}, {p.x + iconSz, p.y + 2.0f + iconSz});
+                ImGui::Dummy({iconSz + 4.0f, 0.0f});
+                ImGui::SameLine(0.0f, 0.0f);
+            }
+        }
+        if (assets && assets->heading) ImGui::PushFont(assets->heading);
+        const auto textPos = ImGui::GetCursorScreenPos();
+        auto* font = ImGui::GetFont();
+        const float fontSize = ImGui::GetFontSize();
+        drawShadowText(draw, font, fontSize, textPos, kNativeWhite, label, 1.5f);
+        ImGui::Dummy(ImGui::CalcTextSize(label));
+        if (assets && assets->heading) ImGui::PopFont();
+        const auto min = ImGui::GetCursorScreenPos();
+        draw.AddLine(min, {min.x + ImGui::GetContentRegionAvail().x, min.y}, kNativeGreenBar, 2.0f);
+        ImGui::Dummy({0, 4});
+    }
+
+    bool nativeActionButton(const char* label, const GameAssets& assets, ImVec2 size = {0, 42}, bool highlight = false) {
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float w = size.x < 0.0f ? std::max(40.0f, availW) : (size.x == 0.0f ? std::max(120.0f, ImGui::CalcTextSize(label).x + 36.0f) : size.x);
+        const float h = size.y <= 0.0f ? 40.0f : size.y;
+        const auto pos = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton(label, {w, h});
+        const bool hovered = ImGui::IsItemHovered();
+        const bool active = ImGui::IsItemActive();
+        const float alpha = ImGui::GetStyle().Alpha;
+        auto& draw = *ImGui::GetWindowDrawList();
+        const ImVec2 end{pos.x + w, pos.y + h};
+        const auto alphaByte = static_cast<ImU32>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
+
+        const GameTexture* tex = nullptr;
+        if (active && assets.confirmBtnPressed.view) tex = &assets.confirmBtnPressed;
+        else if (hovered && assets.confirmBtnHover.view) tex = &assets.confirmBtnHover;
+        else if (assets.confirmBtn.view) tex = &assets.confirmBtn;
+
+        if (tex) {
+            draw.AddImage(textureId(*tex), pos, end, {0, 0}, {1, 1}, IM_COL32(255, 255, 255, alphaByte));
+            if (highlight && !active) {
+                const ImU32 tint = hovered ? IM_COL32(0, 152, 0, static_cast<int>(135 * alpha))
+                                           : IM_COL32(0, 125, 0, static_cast<int>(90 * alpha));
+                draw.AddRectFilled({pos.x + 5, pos.y + 4}, {end.x - 5, end.y - 4}, tint);
+            }
+        } else {
+            const ImU32 fill = active ? IM_COL32(0, 96, 0, alphaByte)
+                             : hovered ? IM_COL32(0, 142, 0, alphaByte)
+                             : highlight ? IM_COL32(0, 88, 0, alphaByte)
+                             : IM_COL32(0, 48, 0, alphaByte);
+            draw.AddRectFilled(pos, end, fill, 2.0f);
+            draw.AddRect(pos, end, hovered ? IM_COL32(215, 36, 36, alphaByte) : IM_COL32(34, 140, 40, alphaByte), 2.0f, 0, 2.0f);
+        }
+
+        ImFont* font = assets.button ? assets.button : ImGui::GetFont();
+        const float fontSize = font->FontSize;
+        const char* hash = std::strstr(label, "##");
+        const std::string visible = hash ? std::string(label, hash) : std::string(label);
+        const auto ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, visible.c_str());
+        const ImVec2 textPos{pos.x + (w - ts.x) * 0.5f, pos.y + (h - ts.y) * 0.5f};
+        const ImU32 textCol = IM_COL32(255, 255, 255, alphaByte);
+        drawShadowText(draw, font, fontSize, textPos, textCol, visible.c_str(), 1.5f);
+        return pressed;
+    }
+
+    bool nativeArrowButton(const char* id, const GameAssets& assets, bool left, float sz = 28.0f) {
+        const auto pos = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton(id, {sz, sz});
+        const bool hovered = ImGui::IsItemHovered();
+        const bool active = ImGui::IsItemActive();
+        const auto alphaByte = static_cast<ImU32>(std::clamp(ImGui::GetStyle().Alpha, 0.0f, 1.0f) * 255.0f);
+        auto& draw = *ImGui::GetWindowDrawList();
+        const GameTexture& tex = left
+            ? ((hovered || active) && assets.arrowLeftActive.view ? assets.arrowLeftActive : assets.arrowLeft)
+            : ((hovered || active) && assets.arrowRightActive.view ? assets.arrowRightActive : assets.arrowRight);
+        if (tex.view) {
+            draw.AddImage(textureId(tex), pos, {pos.x + sz, pos.y + sz}, {0, 0}, {1, 1},
+                          IM_COL32(255, 255, 255, alphaByte));
+        } else {
+            draw.AddRectFilled(pos, {pos.x + sz, pos.y + sz},
+                               hovered ? kNativeGreenBar : IM_COL32(0, 56, 0, alphaByte), 2.0f);
+            drawShadowText(draw, ImGui::GetFont(), ImGui::GetFontSize(),
+                           {pos.x + sz * 0.3f, pos.y + sz * 0.15f}, kNativeWhite, left ? "<" : ">", 1.0f);
+        }
+        return pressed;
+    }
+
+    bool primary(const char* label, ImVec2 size = {0, 40}) {
+        ImGui::PushStyleColor(ImGuiCol_Button, {0.000f, 0.355f, 0.000f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.000f, 0.557f, 0.000f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.000f, 0.430f, 0.000f, 1.0f});
         if (buttonFont_) ImGui::PushFont(buttonFont_);
         const bool pressed = ImGui::Button(label, size);
         if (buttonFont_) ImGui::PopFont();
@@ -1350,65 +1508,133 @@ private:
         return true;
     }
 
-    void hub(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
-        const auto area = ImGui::GetContentRegionAvail();
-        const float width = std::min(area.x, 560.0f);
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (area.x - width) * 0.5f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, area.y * 0.30f - 76.0f));
-        const auto pos = ImGui::GetCursorScreenPos();
-        if (assets.panel.view) ImGui::GetWindowDrawList()->AddImage(textureId(assets.panel), pos,
-            {pos.x + width, pos.y + 256}, {0, 0}, {1, 1}, IM_COL32(145, 153, 170, 210));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.034f, 0.051f, 0.068f, assets.panel.view ? 0.85f : 1.0f});
-        if (ImGui::BeginChild("hub controls", {width, 256}, ImGuiChildFlags_Borders)) {
-            ImGui::Spacing();
-            if (view.connected()) {
-                if (primary("ABRIR SALA", {-1, 51})) setScreen(OverlayScreen::Lobby);
-            } else {
-                if (primary("HOSPEDAR PARTIDA", {-1, 51})) hostLobby(local);
-                if (ImGui::Button("UNIRSE A PARTIDA", {-1, 51})) openBrowser();
-            }
-            if (ImGui::Button("VOLVER AL MENÚ", {-1, 51})) setScreen(OverlayScreen::None);
-            if (!view.status.empty() && view.mode == net::SessionMode::idle) {
-                ImGui::PushTextWrapPos();
-                ImGui::TextColored(kAmber, "%s", view.status.c_str());
-                ImGui::PopTextWrapPos();
-            }
+    const char* hubHint(const net::SessionView& view) const {
+        if (view.connected()) {
+            return hubSelected_ == 0 ? "Vuelve a tu sala cooperativa LAN activa"
+                                     : "Regresa al menú principal de Dark Forces";
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
+        if (hubSelected_ == 0) return "¡Crea una sala cooperativa LAN para hasta 8 jugadores!";
+        if (hubSelected_ == 1) return "Explora salas en red local o conéctate mediante IP directa";
+        return "Regresa al menú principal de Dark Forces";
     }
 
-    void browser(const net::SessionView& view, const GameAssets& assets) {
-        groupTitle("EXPLORADOR LAN");
+    void hub(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets, float scale) {
+        struct Entry { const char* label; int action; };
+        std::vector<Entry> items;
+        if (view.connected()) {
+            items.push_back({"Abrir sala", 0});
+            items.push_back({"Volver al menú", 3});
+        } else {
+            items.push_back({"Hospedar partida", 1});
+            items.push_back({"Unirse a partida", 2});
+            items.push_back({"Volver al menú", 3});
+        }
+        const int count = static_cast<int>(items.size());
+        hubSelected_ = std::clamp(hubSelected_, 0, count - 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) hubSelected_ = (hubSelected_ + 1) % count;
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) hubSelected_ = (hubSelected_ + count - 1) % count;
+
+        const auto area = ImGui::GetContentRegionAvail();
+        const float rowH = std::clamp(58.0f * scale, 42.0f, 66.0f);
+        const float leftMargin = std::clamp(92.0f * scale, 48.0f, 128.0f);
+        const float rightMargin = std::clamp(18.0f * scale, 10.0f, 26.0f);
+        const float barWidth = std::max(220.0f, area.x - leftMargin - rightMargin);
+        const float topStart = std::max(28.0f, area.y * 0.22f);
+        const float iconSize = std::clamp(38.0f * scale, 26.0f, 44.0f);
+        ImFont* itemFont = assets.menuItemFont ? assets.menuItemFont : (assets.heading ? assets.heading : ImGui::GetFont());
+        const float fontSize = std::clamp(itemFont->FontSize * scale, 24.0f, 44.0f);
+        auto& draw = *ImGui::GetWindowDrawList();
+
+        int triggered = -1;
+        const bool enterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + topStart);
+
+        for (int i = 0; i < count; ++i) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + leftMargin);
+            const auto rowPos = ImGui::GetCursorScreenPos();
+            ImGui::PushID(i);
+            const bool clicked = ImGui::InvisibleButton("##hubrow", {barWidth, rowH});
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (hovered) hubSelected_ = i;
+            const bool selected = (hubSelected_ == i);
+
+            if (selected) {
+                draw.AddRectFilled(rowPos, {rowPos.x + barWidth, rowPos.y + rowH}, kNativeGreenBar);
+                if (const auto* crest = rebelIcon(assets, false)) {
+                    const float ix = rowPos.x - iconSize - 16.0f * scale;
+                    const float iy = rowPos.y + (rowH - iconSize) * 0.5f;
+                    draw.AddImage(textureId(*crest), {ix, iy}, {ix + iconSize, iy + iconSize});
+                }
+            }
+            const auto ts = itemFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, items[i].label);
+            const ImVec2 textPos{rowPos.x + 10.0f * scale, rowPos.y + (rowH - ts.y) * 0.5f};
+            drawShadowText(draw, itemFont, fontSize, textPos, selected ? kNativeWhite : kNativeMutedText,
+                           items[i].label, 2.0f);
+            if (clicked || (selected && enterPressed)) triggered = items[i].action;
+        }
+
+        if (!view.status.empty() && view.mode == net::SessionMode::idle) {
+            ImGui::SetCursorPosX(leftMargin);
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + barWidth);
+            ImGui::TextColored(kAmber, "%s", view.status.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        if (triggered == 0) setScreen(OverlayScreen::Lobby);
+        else if (triggered == 1) hostLobby(local);
+        else if (triggered == 2) openBrowser();
+        else if (triggered == 3) setScreen(OverlayScreen::None);
+    }
+
+    void browser(const net::SessionView& view, const GameAssets& assets, bool embedded = false) {
+        groupTitle("SALAS EN RED LOCAL", &assets);
         const auto avail = ImGui::GetContentRegionAvail();
+        const float tableH = std::max(115.0f, avail.y - (embedded ? 172.0f : 186.0f));
         ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
         if (ImGui::BeginTable("Salas LAN", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
-            ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_ScrollY, {0, std::max(115.0f, avail.y - 190.0f)})) {
-            ImGui::TableSetupColumn("Sala / Host", ImGuiTableColumnFlags_WidthStretch, 1.5f);
-            ImGui::TableSetupColumn("Misión", ImGuiTableColumnFlags_WidthStretch, 1.5f);
-            ImGui::TableSetupColumn("Jugadores", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+            ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_ScrollY,
+            {0, tableH})) {
+            ImGui::TableSetupColumn("Sala / Host", ImGuiTableColumnFlags_WidthStretch, 1.55f);
+            ImGui::TableSetupColumn("Misión", ImGuiTableColumnFlags_WidthStretch, 1.45f);
+            ImGui::TableSetupColumn("Jugadores", ImGuiTableColumnFlags_WidthStretch, 0.85f);
             ImGui::TableSetupColumn("Estado", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthStretch, 0.6f);
-            ImGui::TableSetupColumn("##join", ImGuiTableColumnFlags_WidthFixed, 165);
+            ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthStretch, 0.65f);
+            ImGui::TableSetupColumn("##join", ImGuiTableColumnFlags_WidthFixed, 175.0f);
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
             for (const auto& game : view.games) {
                 const auto endpoint = net::toString(game.endpoint);
                 ImGui::PushID(endpoint.c_str());
-                ImGui::TableNextRow(0, 36);
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(game.info.serverName.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
-                ImGui::TableNextColumn(); ImGui::Text("%u/%u", unsigned(game.info.playerCount), unsigned(game.info.maxPlayers));
+                ImGui::TableNextRow(0, 42);
                 ImGui::TableNextColumn();
+                if (const auto* crest = rebelIcon(assets, true)) {
+                    const auto cp = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddImage(textureId(*crest), {cp.x, cp.y + 4}, {cp.x + 18, cp.y + 22});
+                    ImGui::Dummy({22, 0});
+                    ImGui::SameLine(0, 0);
+                }
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(game.info.serverName.c_str());
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("%u / %u", unsigned(game.info.playerCount), unsigned(game.info.maxPlayers));
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(game.info.inMatch ? kAmber : kGreen, "%s",
                     game.info.inMatch ? "EN PARTIDA" : "EN SALA");
                 ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
                 if (assets.mono) ImGui::PushFont(assets.mono);
                 ImGui::Text("%u ms", unsigned(game.pingMs));
                 if (assets.mono) ImGui::PopFont();
                 ImGui::TableNextColumn();
                 ImGui::BeginDisabled(game.info.playerCount >= game.info.maxPlayers);
-                if (ImGui::Button(game.info.inMatch ? "ENTRAR EN PARTIDA" : "UNIRSE")) {
+                if (nativeActionButton(game.info.inMatch ? "Entrar" : "Unirse", assets, {158, 32}, true)) {
                     join(game.endpoint, endpoint.substr(0, endpoint.find(':')));
                 }
                 ImGui::EndDisabled();
@@ -1422,8 +1648,8 @@ private:
             ImGui::EndTable();
         }
         ImGui::Spacing();
-        groupTitle("CONEXIÓN DIRECTA POR IP");
-        ImGui::SetNextItemWidth(200);
+        groupTitle("CONEXIÓN DIRECTA POR IP", &assets);
+        ImGui::SetNextItemWidth(220);
         if (assets.mono) ImGui::PushFont(assets.mono);
         ImGui::InputText("IPv4", address_, sizeof(address_));
         ImGui::SameLine();
@@ -1431,19 +1657,22 @@ private:
         ImGui::InputInt("Puerto", &joinPort_, 0);
         if (assets.mono) ImGui::PopFont();
         ImGui::SameLine();
-        if (primary("CONECTAR", {0, ImGui::GetFrameHeight()})) connectDirect();
+        if (nativeActionButton("Conectar", assets, {146, ImGui::GetFrameHeight() + 4.0f}, true)) connectDirect();
         ImGui::EndDisabled();
         if (!connectError_.empty()) ImGui::TextColored(kAmber, "%s", connectError_.c_str());
         if (view.mode == net::SessionMode::joining || !view.status.empty()) {
-            ImGui::TextDisabled("%s", view.mode == net::SessionMode::joining ? "Conectando…" : view.status.c_str());
+            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? "Conectando…" : view.status.c_str());
         }
+        ImGui::Spacing();
         ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
-        if (ImGui::Button("ACTUALIZAR", {140, 38}) && session_.discover()) session_.startWorker();
+        if (nativeActionButton("Actualizar", assets, {154, 40}, false) && session_.discover()) session_.startWorker();
         ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("VOLVER", {120, 38})) {
-            if (view.mode == net::SessionMode::joining) session_.stop();
-            setScreen(OverlayScreen::MultiplayerHub);
+        if (!embedded) {
+            ImGui::SameLine();
+            if (nativeActionButton("Volver", assets, {140, 40}, false)) {
+                if (view.mode == net::SessionMode::joining) session_.stop();
+                setScreen(OverlayScreen::MultiplayerHub);
+            }
         }
     }
 
@@ -1458,26 +1687,28 @@ private:
     }
 
     void lobbyRoster(const net::SessionView& view, const GameAssets& assets, bool host) {
-        groupTitle("JUGADORES");
-        const auto rowHeight = std::clamp(ImGui::GetContentRegionAvail().y / 8 - ImGui::GetStyle().ItemSpacing.y,
-                                          50.0f, 68.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 5});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6, 3});
+        groupTitle("JUGADORES", &assets);
+        const auto rowHeight = std::clamp(ImGui::GetContentRegionAvail().y / 8.0f - ImGui::GetStyle().ItemSpacing.y,
+                                          46.0f, 64.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 4});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6, 2});
         for (std::size_t id = 0; id < view.lobby.slots.size(); ++id) {
             const auto& slot = view.lobby.slots[id];
             ImGui::PushID(static_cast<int>(id));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.095f, 0.12f, 0.15f, 0.95f});
+            ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                slot.occupied ? ImVec4{0.000f, 0.145f, 0.000f, 0.94f}
+                              : ImVec4{0.000f, 0.075f, 0.000f, 0.72f});
             if (ImGui::BeginChild("jugador", {0, rowHeight}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
                 if (assets.mono) ImGui::PushFont(assets.mono);
-                ImGui::TextDisabled("%02u", unsigned(id + 1));
+                ImGui::TextColored(kMutedGreen, "%02u", unsigned(id + 1));
                 if (assets.mono) ImGui::PopFont();
                 ImGui::SameLine();
                 if (slot.occupied) {
                     const auto tint = color(slot.identity.color);
                     const auto p = ImGui::GetCursorScreenPos();
-                    ImGui::GetWindowDrawList()->AddCircleFilled({p.x + 5, p.y + 8}, 4,
+                    ImGui::GetWindowDrawList()->AddCircleFilled({p.x + 5, p.y + 8}, 4.5f,
                         ImGui::ColorConvertFloat4ToU32(tint));
-                    ImGui::Dummy({10, 0});
+                    ImGui::Dummy({11, 0});
                     ImGui::SameLine();
                     const auto* badge = id == net::kHostId ? "HOST" : slot.lobbyReady ? "LISTO" : "ESPERANDO";
                     const float badgeWidth = ImGui::CalcTextSize(badge).x;
@@ -1493,7 +1724,7 @@ private:
                     ImGui::SameLine();
                     ImGui::TextColored(id == net::kHostId ? kAmber : slot.lobbyReady ? kGreen :
                         ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", badge);
-                    ImGui::TextDisabled("%s", kCharacters[slot.identity.sprite]);
+                    ImGui::TextColored(kMutedGreen, "%s", kCharacters[slot.identity.sprite]);
                     ImGui::SameLine();
                     if (assets.mono) ImGui::PushFont(assets.mono);
                     ImGui::TextDisabled("%u ms", unsigned(slot.pingMs));
@@ -1516,18 +1747,18 @@ private:
     void characterPreview(GameAssets& assets) {
         const auto p = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float height = std::clamp(ImGui::GetContentRegionAvail().y - 184.0f, 115.0f, 300.0f);
+        const float height = std::clamp(ImGui::GetContentRegionAvail().y - 196.0f, 118.0f, 290.0f);
         const ImVec2 end{p.x + width, p.y + height};
         auto& draw = *ImGui::GetWindowDrawList();
-        draw.AddRectFilled(p, end, IM_COL32(6, 15, 23, 255), 3);
+        draw.AddRectFilled(p, end, IM_COL32(0, 18, 0, 255), 2);
         draw.PushClipRect(p, end, true);
-        constexpr auto grid = IM_COL32(66, 177, 197, 34);
+        constexpr auto grid = IM_COL32(24, 148, 32, 42);
         const ImVec2 center{p.x + width * 0.5f, p.y + height * 0.48f};
         for (float x = center.x - 20; x > p.x; x -= 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
         for (float x = center.x; x < end.x; x += 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
         for (float y = p.y + 10; y < end.y; y += 20) draw.AddLine({p.x, y}, {end.x, y}, grid);
-        draw.AddEllipse({center.x, end.y - height * 0.13f}, {width * 0.26f, height * 0.067f},
-                        IM_COL32(69, 195, 220, 96));
+        draw.AddEllipse({center.x, end.y - height * 0.13f}, {width * 0.27f, height * 0.068f},
+                        IM_COL32(36, 200, 44, 120), 0, 2.0f);
         if (const auto* frame = assets.character(config_.identity.sprite, previewPose_, previewDirection_,
                                                   ImGui::GetTime() - previewStarted_)) {
             const float resolution = frame->pointSampled ? 1.0f : 2.0f;
@@ -1542,38 +1773,48 @@ private:
             assets.drawCharacter(draw, *frame, min, {min.x + w * scale, min.y + h * scale},
                                  ImGui::ColorConvertFloat4ToU32(tint));
         } else {
-            draw.AddText({p.x + 14, center.y}, IM_COL32(180, 193, 205, 255), "Vista previa no disponible");
+            draw.AddText({p.x + 14, center.y}, IM_COL32(150, 185, 150, 255), "Vista previa no disponible");
         }
         draw.PopClipRect();
-        draw.AddRect(p, end, IM_COL32(96, 142, 153, 155), 3);
+        draw.AddRect(p, end, kNativeGreenBorder, 2, 0, 1.5f);
         ImGui::Dummy({width, height});
     }
 
     void lobbyProfile(const net::SessionView& view, GameAssets& assets) {
-        groupTitle("PERSONAJE");
+        groupTitle("PERSONAJE", &assets);
         characterPreview(assets);
-        if (ImGui::SmallButton("< Rotar")) previewDirection_ = (previewDirection_ + 7) % 8;
+        if (nativeArrowButton("##rotL", assets, true, 26.0f)) previewDirection_ = (previewDirection_ + 7) % 8;
         ImGui::SameLine();
-        if (ImGui::SmallButton("Rotar >")) previewDirection_ = (previewDirection_ + 1) % 8;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kMutedGreen, "Rotar");
+        ImGui::SameLine();
+        if (nativeArrowButton("##rotR", assets, false, 26.0f)) previewDirection_ = (previewDirection_ + 1) % 8;
         ImGui::SameLine();
         constexpr std::array poses{"Quieto", "Caminar", "Disparar"};
         auto pose = static_cast<int>(previewPose_);
-        ImGui::SetNextItemWidth(112);
+        ImGui::SetNextItemWidth(std::max(105.0f, ImGui::GetContentRegionAvail().x));
         if (ImGui::Combo("##postura", &pose, poses.data(), static_cast<int>(poses.size()))) {
             previewPose_ = static_cast<unsigned>(pose);
             previewStarted_ = ImGui::GetTime();
         }
         ImGui::BeginDisabled(view.lobby.inMatch);
-        ImGui::SetNextItemWidth(-64);
+        ImGui::SetNextItemWidth(-70);
         bool changed = ImGui::InputText("Nombre", name_, sizeof(name_));
         const auto sprite = config_.identity.sprite;
-        if (ImGui::SmallButton("<##personaje")) {
+        if (nativeArrowButton("##charL", assets, true, 26.0f)) {
             config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacters.size() - 1) % kCharacters.size());
         }
         ImGui::SameLine();
-        ImGui::TextUnformatted(kCharacters[config_.identity.sprite]);
+        const float labelSpace = std::max(80.0f, ImGui::GetContentRegionAvail().x - 36.0f);
+        const auto charLabel = kCharacters[config_.identity.sprite];
+        const auto textSz = ImGui::CalcTextSize(charLabel);
+        const auto labelPos = ImGui::GetCursorScreenPos();
+        drawShadowText(*ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(),
+                       {labelPos.x + std::max(0.0f, (labelSpace - textSz.x) * 0.5f), labelPos.y + 4.0f},
+                       kNativeWhite, charLabel, 1.0f);
+        ImGui::Dummy({labelSpace, 26.0f});
         ImGui::SameLine();
-        if (ImGui::SmallButton(">##personaje")) {
+        if (nativeArrowButton("##charR", assets, false, 26.0f)) {
             config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacters.size());
         }
         changed |= sprite != config_.identity.sprite;
@@ -1627,7 +1868,7 @@ private:
     }
 
     void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
-        groupTitle("MISIÓN");
+        groupTitle("MISIÓN", &assets);
         auto mission = static_cast<int>(view.lobby.levelIndex);
         auto difficulty = static_cast<int>(view.lobby.difficulty);
         auto rules = view.lobby.rules;
@@ -1642,47 +1883,89 @@ private:
         ImGui::SetNextItemWidth(-1);
         changed |= ImGui::Combo("##dificultad", &difficulty, kDifficulty.data(), static_cast<int>(kDifficulty.size()));
         ImGui::EndDisabled();
-        if (ImGui::Button("AJUSTES DE SALA", {-1, 34}) || std::exchange(openSettingsPopup_, false)) {
+        if (nativeActionButton("Ajustes de sala", assets, {-1, 36}, false) || std::exchange(openSettingsPopup_, false)) {
             ImGui::OpenPopup("Ajustes de sala");
         }
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
-        ImGui::SetNextWindowSize({410, 0}, ImGuiCond_Appearing);
-        if (ImGui::BeginPopup("Ajustes de sala")) {
-            if (assets.dialog.view) {
-                const auto p = ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddImage(textureId(assets.dialog), p, {p.x + 380, p.y + 220},
-                    {0, 0}, {1, 1}, IM_COL32(105, 117, 135, 125));
+        const auto* vp = ImGui::GetMainViewport();
+        const float sc = std::clamp(vp->Size.y / 1080.0f, 0.65f, 1.35f);
+        const ImVec2 popSize{std::min(vp->Size.x * 0.72f, 650.0f * sc), std::min(vp->Size.y * 0.72f, 470.0f * sc)};
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+        ImGui::SetNextWindowSize(popSize, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, {0, 0, 0, 0});
+        if (ImGui::BeginPopup("Ajustes de sala", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+            const auto pos = ImGui::GetWindowPos();
+            const auto sz = ImGui::GetWindowSize();
+            auto& draw = *ImGui::GetWindowDrawList();
+            if (assets.panel.view) {
+                draw.AddImage(textureId(assets.panel), pos, {pos.x + sz.x, pos.y + sz.y});
+            } else {
+                draw.AddRectFilled(pos, {pos.x + sz.x, pos.y + sz.y}, kNativeGreenBg);
+                draw.AddRect(pos, {pos.x + sz.x, pos.y + sz.y}, kNativeGreenBorder, 0, 0, 2);
             }
-            groupTitle("AJUSTES DE SALA");
-            ImGui::BeginDisabled(!host || view.lobby.inMatch);
-            int seats = rules.maxPlayers;
-            const auto minimum = std::max(2, count);
-            if (ImGui::SliderInt("Máx. jugadores", &seats, minimum, 8, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-                rules.maxPlayers = static_cast<std::uint8_t>(seats);
-                changed = true;
-            }
-            changed |= ImGui::Checkbox("Fuego amigo", &rules.friendlyFire);
-            changed |= ImGui::Checkbox("Respawn estilo Doom", &rules.doomRespawn);
-            int delay = rules.respawnDelaySec;
-            if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d s", ImGuiSliderFlags_AlwaysClamp)) {
-                rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
-                changed = true;
-            }
-            changed |= ImGui::Checkbox("Conservar armas al recogerlas", &rules.weaponStay);
-            changed |= ImGui::Checkbox("Llaves compartidas", &rules.sharedKeys);
-            ImGui::EndDisabled();
-            ImGui::TextDisabled("Puerto de la sala %u", unsigned(view.gamePort));
-            if (host) {
-                ImGui::SetNextItemWidth(120);
-                if (ImGui::InputInt("Puerto para la próxima sala", &hostPort_, 0)) {
-                    hostPort_ = std::clamp(hostPort_, 1, 65535);
-                    config_.port = static_cast<std::uint16_t>(hostPort_);
-                    saved();
+            ImFont* hdrFont = assets.barFont ? assets.barFont : (assets.heading ? assets.heading : ImGui::GetFont());
+            const float hdrSize = std::clamp(hdrFont->FontSize * 0.85f * sc, 16.0f, 24.0f);
+            const char* hdrText = "Ajustes de sala";
+            const auto hts = hdrFont->CalcTextSizeA(hdrSize, FLT_MAX, 0.0f, hdrText);
+            drawShadowText(draw, hdrFont, hdrSize,
+                           {pos.x + (sz.x - hts.x) * 0.5f, pos.y + sz.y * 0.060f - hts.y * 0.5f},
+                           kNativeWhite, hdrText, 1.5f);
+
+            char footerBuf[96];
+            std::snprintf(footerBuf, sizeof(footerBuf), "Puerto de la sala: %u", unsigned(view.gamePort));
+            const auto fts = hdrFont->CalcTextSizeA(hdrSize * 0.85f, FLT_MAX, 0.0f, footerBuf);
+            drawShadowText(draw, hdrFont, hdrSize * 0.85f,
+                           {pos.x + (sz.x - fts.x) * 0.5f, pos.y + sz.y * 0.946f - fts.y * 0.5f},
+                           IM_COL32(225, 232, 225, 255), footerBuf, 1.5f);
+
+            const ImVec2 innerPos{pos.x + sz.x * 0.088f, pos.y + sz.y * 0.125f};
+            const ImVec2 innerSz{sz.x * 0.806f, sz.y * 0.745f};
+            ImGui::SetCursorScreenPos(innerPos);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 6});
+            if (ImGui::BeginChild("##ajustes_inner", innerSz, ImGuiChildFlags_None)) {
+                ImGui::BeginDisabled(!host || view.lobby.inMatch);
+                int seats = rules.maxPlayers;
+                const auto minimum = std::max(2, count);
+                if (ImGui::SliderInt("Máx. jugadores", &seats, minimum, 8, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                    rules.maxPlayers = static_cast<std::uint8_t>(seats);
+                    changed = true;
+                }
+                changed |= ImGui::Checkbox("Fuego amigo", &rules.friendlyFire);
+                changed |= ImGui::Checkbox("Respawn estilo Doom", &rules.doomRespawn);
+                int delay = rules.respawnDelaySec;
+                if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d s", ImGuiSliderFlags_AlwaysClamp)) {
+                    rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
+                    changed = true;
+                }
+                changed |= ImGui::Checkbox("Conservar armas al recogerlas", &rules.weaponStay);
+                changed |= ImGui::Checkbox("Llaves compartidas", &rules.sharedKeys);
+                ImGui::EndDisabled();
+                if (host) {
+                    ImGui::Spacing();
+                    ImGui::SetNextItemWidth(130);
+                    if (ImGui::InputInt("Puerto para próxima sala", &hostPort_, 0)) {
+                        hostPort_ = std::clamp(hostPort_, 1, 65535);
+                        config_.port = static_cast<std::uint16_t>(hostPort_);
+                        saved();
+                    }
+                }
+                ImGui::Spacing();
+                const float btnW = 165.0f;
+                ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - btnW) * 0.5f);
+                if (nativeActionButton("Cerrar", assets, {btnW, 38}, true) ||
+                    (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+                    ImGui::CloseCurrentPopup();
                 }
             }
-            if (ImGui::Button("CERRAR")) ImGui::CloseCurrentPopup();
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
             ImGui::EndPopup();
         }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
         if (changed && host && !view.lobby.inMatch) {
             session_.updateLobbyConfig(rules, static_cast<std::uint8_t>(mission), static_cast<std::uint8_t>(difficulty));
             if (config_.rules != rules) {
@@ -1690,25 +1973,27 @@ private:
                 saved();
             }
         }
-        groupTitle("CHAT DE SALA");
+        ImGui::Spacing();
+        groupTitle("CHAT DE SALA", &assets);
         lobbyChat(view);
     }
 
     void lobby(const net::SessionView& view, GameAssets& assets) {
         if (!view.connected() || view.localId >= net::kMaxPlayers) {
-            ImGui::TextDisabled("%s", view.mode == net::SessionMode::joining ? "Conectando…" : "Sala no disponible");
-            if (ImGui::Button("VOLVER")) setScreen(OverlayScreen::MultiplayerHub);
+            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? "Conectando…" : "Sala no disponible");
+            if (nativeActionButton("Volver", assets, {150, 40}, false)) setScreen(OverlayScreen::MultiplayerHub);
             return;
         }
         const bool host = view.mode == net::SessionMode::hosting;
         const int count = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
             [](const net::Slot& slot) { return slot.occupied; }));
         const auto& ownSlot = view.lobby.slots[view.localId];
-        const float buttonsHeight = view.lobby.inMatch ? 99.0f : 71.0f;
+        const float buttonsHeight = view.lobby.inMatch ? 88.0f : 64.0f;
         const auto avail = ImGui::GetContentRegionAvail();
         const float gap = ImGui::GetStyle().ItemSpacing.x;
         const float width = (avail.x - 2 * gap) / 3.0f;
         const float height = std::max(140.0f, avail.y - buttonsHeight);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.000f, 0.088f, 0.000f, 0.85f});
         if (ImGui::BeginChild("Jugadores", {width, height}, ImGuiChildFlags_Borders)) lobbyRoster(view, assets, host);
         ImGui::EndChild();
         ImGui::SameLine();
@@ -1717,10 +2002,11 @@ private:
         ImGui::SameLine();
         if (ImGui::BeginChild("Misión y chat", {0, height}, ImGuiChildFlags_Borders)) lobbyMission(view, assets, host, count);
         ImGui::EndChild();
+        ImGui::PopStyleColor();
         ImGui::Spacing();
         if (view.lobby.inMatch) {
             ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s", kMissions[view.lobby.levelIndex]);
-            if (primary(view.matchJoined ? "CONTINUAR PARTIDA" : "UNIRSE A LA PARTIDA", {245, 43})) {
+            if (nativeActionButton(view.matchJoined ? "Continuar partida" : "Unirse a la partida", assets, {245, 42}, true)) {
                 if (view.matchJoined) setScreen(OverlayScreen::None);
                 else session_.joinMatch();
             }
@@ -1728,25 +2014,75 @@ private:
         } else if (host) {
             const auto ready = 1 + std::count_if(view.lobby.slots.begin() + 1, view.lobby.slots.end(),
                 [](const net::Slot& slot) { return slot.occupied && slot.lobbyReady; });
+            ImGui::AlignTextToFramePadding();
             ImGui::TextColored(ready == count ? kGreen : kAmber, "Listos: %d / %d", static_cast<int>(ready), count);
             ImGui::SameLine();
             ImGui::BeginDisabled(ready == count);
             ImGui::Checkbox("Forzar inicio", &forceStart_);
             ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 20.0f);
             ImGui::BeginDisabled(ready != count && !forceStart_);
-            if (primary("EMPEZAR PARTIDA", {232, 43})) session_.startMatch(forceStart_);
+            if (nativeActionButton("Empezar partida", assets, {236, 42}, true)) session_.startMatch(forceStart_);
             ImGui::EndDisabled();
             ImGui::SameLine();
         } else {
-            if (primary(ownSlot.lobbyReady ? "CANCELAR LISTO" : "¡ESTOY LISTO!", {207, 43})) {
+            if (nativeActionButton(ownSlot.lobbyReady ? "Cancelar listo" : "¡Estoy listo!", assets, {214, 42}, true)) {
                 session_.setLobbyReady(!ownSlot.lobbyReady);
             }
             ImGui::SameLine();
         }
-        if (ImGui::Button(host ? "CERRAR SALA" : "SALIR DE LA SALA", {174, 43})) {
+        if (nativeActionButton(host ? "Cerrar sala" : "Salir de la sala", assets, {188, 42}, false)) {
             session_.disconnect(host ? "El anfitrión cerró la sala" : "Salió de la sala");
             setScreen(host ? OverlayScreen::MultiplayerHub : OverlayScreen::ServerBrowser);
         }
+    }
+
+    void drawBottomLegend(ImDrawList& draw, ImVec2 vpPos, ImVec2 vpSize, float scale, const GameAssets& assets,
+                          bool showEnter, bool showEsc) {
+        const float barH = std::clamp(64.0f * scale, 44.0f, 74.0f);
+        const float barY = vpPos.y + vpSize.y - barH;
+        draw.AddRectFilled({vpPos.x, barY}, {vpPos.x + vpSize.x, vpPos.y + vpSize.y}, IM_COL32(4, 6, 8, 242));
+
+        ImFont* labelFont = assets.button ? assets.button : ImGui::GetFont();
+        const float labelSz = std::clamp(22.0f * scale, 14.0f, 25.0f);
+        const float keySz = std::clamp(15.0f * scale, 11.0f, 18.0f);
+        float x = vpPos.x + 22.0f * scale;
+        const float cy = barY + barH * 0.5f;
+
+        auto drawPrompt = [&](const char* key, const char* label) {
+            const auto kts = labelFont->CalcTextSizeA(keySz, FLT_MAX, 0.0f, key);
+            const float kw = std::max(44.0f * scale, kts.x + 18.0f * scale);
+            const float kh = std::clamp(34.0f * scale, 24.0f, 38.0f);
+            const ImVec2 kmin{x, cy - kh * 0.5f};
+            const ImVec2 kmax{x + kw, cy + kh * 0.5f};
+            draw.AddRectFilled(kmin, kmax, IM_COL32(62, 66, 70, 235), 4.0f);
+            draw.AddRect(kmin, kmax, IM_COL32(132, 138, 145, 220), 4.0f, 0, 1.5f);
+            draw.AddText(labelFont, keySz, {kmin.x + (kw - kts.x) * 0.5f, kmin.y + (kh - kts.y) * 0.5f},
+                         IM_COL32(238, 240, 242, 255), key);
+            x = kmax.x + 10.0f * scale;
+            const auto lts = labelFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, label);
+            drawShadowText(draw, labelFont, labelSz, {x, cy - lts.y * 0.5f}, kNativeWhite, label, 1.5f);
+            x += lts.x + 26.0f * scale;
+        };
+        if (showEnter) drawPrompt("Enter", "Seleccionar");
+        if (showEsc) drawPrompt("Esc", "Volver");
+
+        const char* copy = "1995-2024 TM and © Lucasfilm Ltd.";
+        const float copySz = std::clamp(16.0f * scale, 12.0f, 18.0f);
+        const auto cts = labelFont->CalcTextSizeA(copySz, FLT_MAX, 0.0f, copy);
+        draw.AddText(labelFont, copySz, {vpPos.x + (vpSize.x - cts.x) * 0.5f, cy - cts.y * 0.5f},
+                     IM_COL32(64, 68, 72, 220), copy);
+
+        const char* agentName = name_[0] ? name_ : "Kyle Katarn";
+        const auto nts = labelFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, agentName);
+        float rx = vpPos.x + vpSize.x - 22.0f * scale;
+        if (const auto* crest = rebelIcon(assets, true)) {
+            const float isz = std::clamp(28.0f * scale, 20.0f, 32.0f);
+            rx -= isz;
+            draw.AddImage(textureId(*crest), {rx, cy - isz * 0.5f}, {rx + isz, cy + isz * 0.5f});
+            rx -= 10.0f * scale;
+        }
+        drawShadowText(draw, labelFont, labelSz, {rx - nts.x, cy - nts.y * 0.5f}, kNativeWhite, agentName, 1.5f);
     }
 
     void fullScreen(OverlayScreen screen, const net::SessionView& view, const game::LocalPlayerSnapshot& local,
@@ -1755,37 +2091,130 @@ private:
         ImGui::SetNextWindowPos(viewport->Pos);
         ImGui::SetNextWindowSize(viewport->Size);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {26, 19});
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.023f, 0.033f, 0.048f, 1});
-        if (ImGui::Begin("##Multijugador", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.01f, 0.015f, 0.02f, 1.0f});
+        if (ImGui::Begin("##Multijugador", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
             const auto p = viewport->Pos;
             const auto size = viewport->Size;
+            const float scale = std::clamp(size.y / 1080.0f, 0.55f, 1.5f);
             auto& draw = *ImGui::GetWindowDrawList();
+
+            // Authentic Star Wars: Dark Forces title backdrop (matches native Menú principal).
             if (assets.title.view) {
                 const auto& image = assets.title;
                 const float cover = std::max(size.x / float(image.width), size.y / float(image.height));
                 const ImVec2 uv{size.x / (cover * float(image.width)), size.y / (cover * float(image.height))};
                 draw.AddImage(textureId(image), p, {p.x + size.x, p.y + size.y},
                     {(1 - uv.x) * 0.5f, (1 - uv.y) * 0.5f}, {(1 + uv.x) * 0.5f, (1 + uv.y) * 0.5f},
-                    IM_COL32(255, 255, 255, screen == OverlayScreen::MultiplayerHub ? 92 : 56));
+                    IM_COL32(255, 255, 255, screen == OverlayScreen::MultiplayerHub ? 255 : 225));
             }
-            const auto titleEnd = ImVec2{p.x + size.x, p.y + 92};
-            draw.AddRectFilled(p, titleEnd, IM_COL32(8, 14, 23, 235));
-            draw.AddLine({p.x, titleEnd.y}, titleEnd, IM_COL32(190, 140, 57, 175), 2);
-            if (assets.heading) ImGui::PushFont(assets.heading);
-            ImGui::TextColored(kAmber, "STAR WARS: DARK FORCES — MULTIJUGADOR LAN");
-            if (assets.heading) ImGui::PopFont();
-            const auto* title = screen == OverlayScreen::Lobby ? "Sala multijugador" :
-                screen == OverlayScreen::ServerBrowser ? "Unirse a partida" : "Multijugador";
-            ImGui::TextColored(kCyan, "%s", title);
-            ImGui::SetCursorPosY(std::max(111.0f, ImGui::GetCursorPosY()));
-            if (screen == OverlayScreen::MultiplayerHub) hub(view, local, assets);
-            else if (screen == OverlayScreen::ServerBrowser) browser(view, assets);
-            else lobby(view, assets);
+            if (screen != OverlayScreen::MultiplayerHub) {
+                draw.AddRectFilled(p, {p.x + size.x, p.y + size.y}, IM_COL32(0, 4, 8, 95));
+            }
+
+            const bool isHub = (screen == OverlayScreen::MultiplayerHub);
+            const GameTexture& frameTex = (!isHub && assets.vaultPanel.view) ? assets.vaultPanel : assets.panel;
+            const bool isVault = (!isHub && assets.vaultPanel.view != nullptr);
+            const float frameW = isHub ? std::min(size.x * 0.88f, 1222.0f * scale)
+                                       : std::min(size.x * 0.92f, 1656.0f * scale);
+            const float frameH = isHub ? std::min(size.y * 0.76f, 813.0f * scale)
+                                       : std::min(size.y * 0.77f, 822.0f * scale);
+            const ImVec2 frameMin{p.x + (size.x - frameW) * 0.5f, p.y + (isHub ? 150.0f : 142.0f) * scale};
+            const ImVec2 frameMax{frameMin.x + frameW, frameMin.y + frameH};
+
+            // Centered bold white screen title directly above the metallic datapad frame.
+            const char* screenTitle = screen == OverlayScreen::Lobby ? "Sala multijugador"
+                                    : screen == OverlayScreen::ServerBrowser ? "Unirse a partida"
+                                    : "Multijugador";
+            ImFont* tFont = assets.titleFont ? assets.titleFont : (assets.heading ? assets.heading : ImGui::GetFont());
+            const float tSize = std::clamp(tFont->FontSize * scale, 28.0f, 62.0f);
+            const auto tts = tFont->CalcTextSizeA(tSize, FLT_MAX, 0.0f, screenTitle);
+            drawShadowText(draw, tFont, tSize,
+                           {p.x + (size.x - tts.x) * 0.5f, frameMin.y - tts.y - 10.0f * scale},
+                           kNativeWhite, screenTitle, 3.0f);
+
+            // Metallic datapad frame with authentic phosphor-green screen interior.
+            if (frameTex.view) {
+                draw.AddImage(textureId(frameTex), frameMin, frameMax);
+            } else {
+                draw.AddRectFilled(frameMin, frameMax, kNativeGreenBg);
+                draw.AddRect(frameMin, frameMax, IM_COL32(82, 92, 108, 255), 0, 0, 6.0f);
+            }
+
+            // Top recessed metallic header hint bar & bottom metallic footer status bar.
+            const char* topHint = isHub ? hubHint(view)
+                                : screen == OverlayScreen::ServerBrowser
+                                    ? "Selecciona una sala en red local o conéctate mediante IP directa"
+                                : view.lobby.inMatch
+                                    ? "¡Partida en curso! Únete ahora o espera a la siguiente misión"
+                                    : "Configura tu personaje, misión y reglas antes de iniciar la partida";
+            char footerBuf[160];
+            const char* agentName = name_[0] ? name_ : "Kyle Katarn";
+            if (screen == OverlayScreen::Lobby && view.connected()) {
+                const int occupied = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
+                    [](const net::Slot& s) { return s.occupied; }));
+                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s   ·   Jugadores: %d/%u   ·   Puerto LAN: %u",
+                              agentName, occupied, unsigned(view.lobby.rules.maxPlayers), unsigned(view.gamePort));
+            } else if (screen == OverlayScreen::ServerBrowser) {
+                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s   ·   Salas LAN detectadas: %u",
+                              agentName, static_cast<unsigned>(view.games.size()));
+            } else {
+                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s", agentName);
+            }
+
+            ImFont* bFont = assets.barFont ? assets.barFont : (assets.button ? assets.button : ImGui::GetFont());
+            const float topFontSz = std::clamp(bFont->FontSize * (isVault ? 0.88f : 1.0f) * scale, 15.0f, 28.0f);
+            const float botFontSz = std::clamp(bFont->FontSize * (isVault ? 0.86f : 1.0f) * scale, 15.0f, 28.0f);
+            const auto hts = bFont->CalcTextSizeA(topFontSz, FLT_MAX, 0.0f, topHint);
+            const auto fts = bFont->CalcTextSizeA(botFontSz, FLT_MAX, 0.0f, footerBuf);
+            const float topBarY = frameMin.y + frameH * (isVault ? 0.036f : 0.062f) - hts.y * 0.5f;
+            const float botBarY = frameMin.y + frameH * (isVault ? 0.962f : 0.946f) - fts.y * 0.5f;
+            drawShadowText(draw, bFont, topFontSz, {frameMin.x + (frameW - hts.x) * 0.5f, topBarY},
+                           kNativeWhite, topHint, 2.0f);
+            drawShadowText(draw, bFont, botFontSz, {frameMin.x + (frameW - fts.x) * 0.5f, botBarY},
+                           IM_COL32(228, 232, 228, 255), footerBuf, 2.0f);
+
+            // Pixel-accurate green terminal interior coordinates measured from DarkEX.kpf PNGs.
+            const float x0Ratio = isVault ? 0.044f : 0.070f;
+            const float x1Ratio = isVault ? 0.945f : 0.912f;
+            const float y0Ratio = isVault ? 0.078f : 0.108f;
+            const float y1Ratio = isVault ? 0.918f : 0.886f;
+            const ImVec2 innerMin{frameMin.x + frameW * x0Ratio, frameMin.y + frameH * y0Ratio};
+            const ImVec2 innerSz{frameW * (x1Ratio - x0Ratio), frameH * (y1Ratio - y0Ratio)};
+            const float pad = isHub ? 8.0f * scale : 14.0f * scale;
+
+            ImGui::SetCursorScreenPos({innerMin.x + pad, innerMin.y + pad});
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+            if (ImGui::BeginChild("##datapad_screen", {innerSz.x - 2 * pad, innerSz.y - 2 * pad},
+                                  ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                if (screen == OverlayScreen::MultiplayerHub) hub(view, local, assets, scale);
+                else if (screen == OverlayScreen::ServerBrowser) browser(view, assets, false);
+                else lobby(view, assets);
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+
+            drawBottomLegend(draw, p, size, scale, assets, isHub, true);
+
+            // Keyboard Esc navigation when no text field or modal popup is active.
+            if (!ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                if (screen == OverlayScreen::MultiplayerHub) setScreen(OverlayScreen::None);
+                else if (screen == OverlayScreen::ServerBrowser) {
+                    if (view.mode == net::SessionMode::joining) session_.stop();
+                    setScreen(OverlayScreen::MultiplayerHub);
+                } else if (screen == OverlayScreen::Lobby && view.lobby.inMatch && view.matchJoined) {
+                    setScreen(OverlayScreen::None);
+                }
+            }
         }
         ImGui::End();
         ImGui::PopStyleColor();
-        ImGui::PopStyleVar(2);
+        ImGui::PopStyleVar(3);
     }
 
     static void chatLine(const net::SessionChatLine& line) {
@@ -1804,7 +2233,7 @@ private:
         ImGui::SetNextWindowPos({viewport->WorkPos.x + 18, viewport->WorkPos.y + viewport->WorkSize.y - 196},
                                ImGuiCond_Always, {0, 1});
         ImGui::SetNextWindowSize({std::min(570.0f, viewport->WorkSize.x * 0.58f), 0});
-        ImGui::SetNextWindowBgAlpha(0.76f);
+        ImGui::SetNextWindowBgAlpha(0.80f);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
         const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_AlwaysAutoResize | (typing ? ImGuiWindowFlags_None :
@@ -1882,37 +2311,93 @@ private:
     }
 
     void menu(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
-        ImGui::SetNextWindowSize({714, 527}, ImGuiCond_FirstUseEver);
-        bool show = true;
-        if (ImGui::Begin("Multijugador · Menú rápido", &show)) {
-            if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.status.c_str());
-            const bool host = view.mode == net::SessionMode::hosting;
-            if (view.connected()) {
-                if (host && view.lobby.inMatch && ImGui::Button("VOLVER TODOS A LA SALA")) session_.returnToLobby();
-                if (host && view.lobby.inMatch) ImGui::SameLine();
-                if (ImGui::Button("ABRIR SALA")) setScreen(OverlayScreen::Lobby);
-            } else if (ImGui::Button("MULTIJUGADOR LAN")) setScreen(OverlayScreen::MultiplayerHub);
-            if (ImGui::BeginTabBar("coop")) {
-                auto tabFlag = [&](int idx) -> ImGuiTabItemFlags {
-                    return requestedTab_ == idx ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
-                };
-                if (ImGui::BeginTabItem("Ajustes", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Red LAN", nullptr, tabFlag(1))) { browser(view, assets); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Jugadores y chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Debug / Hooks", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
-                requestedTab_ = -1;
-                ImGui::EndTabBar();
+        const auto* vp = ImGui::GetMainViewport();
+        const float sc = std::clamp(vp->Size.y / 1080.0f, 0.65f, 1.35f);
+        const ImVec2 winSz{std::min(vp->Size.x * 0.84f, 1020.0f * sc), std::min(vp->Size.y * 0.80f, 670.0f * sc)};
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+        ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0, 0, 0, 0});
+        bool closeRequested = false;
+        if (ImGui::Begin("##MultijugadorMenuRapido", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar)) {
+            const auto pos = ImGui::GetWindowPos();
+            const auto sz = ImGui::GetWindowSize();
+            auto& draw = *ImGui::GetWindowDrawList();
+            const GameTexture& frame = assets.vaultPanel.view ? assets.vaultPanel : assets.panel;
+            const bool isVault = assets.vaultPanel.view != nullptr;
+            if (frame.view) {
+                draw.AddImage(textureId(frame), pos, {pos.x + sz.x, pos.y + sz.y});
+            } else {
+                draw.AddRectFilled(pos, {pos.x + sz.x, pos.y + sz.y}, kNativeGreenBg);
+                draw.AddRect(pos, {pos.x + sz.x, pos.y + sz.y}, kNativeGreenBorder, 0, 0, 3);
             }
+
+            ImFont* bFont = assets.barFont ? assets.barFont : (assets.heading ? assets.heading : ImGui::GetFont());
+            const float hdrSz = std::clamp(bFont->FontSize * 0.86f * sc, 16.0f, 24.0f);
+            const char* hdrText = "Multijugador · Menú rápido";
+            const auto hts = bFont->CalcTextSizeA(hdrSz, FLT_MAX, 0.0f, hdrText);
+            drawShadowText(draw, bFont, hdrSz,
+                           {pos.x + (sz.x - hts.x) * 0.5f, pos.y + sz.y * (isVault ? 0.036f : 0.061f) - hts.y * 0.5f},
+                           kNativeWhite, hdrText, 1.5f);
+
+            const char* footText = "Pulsa F9 o Esc para volver a la partida";
+            const auto fts = bFont->CalcTextSizeA(hdrSz * 0.85f, FLT_MAX, 0.0f, footText);
+            drawShadowText(draw, bFont, hdrSz * 0.85f,
+                           {pos.x + (sz.x - fts.x) * 0.5f, pos.y + sz.y * (isVault ? 0.962f : 0.946f) - fts.y * 0.5f},
+                           IM_COL32(224, 232, 224, 255), footText, 1.5f);
+
+            const float x0 = isVault ? 0.048f : 0.076f;
+            const float x1 = isVault ? 0.940f : 0.908f;
+            const float y0 = isVault ? 0.084f : 0.114f;
+            const float y1 = isVault ? 0.914f : 0.880f;
+            ImGui::SetCursorScreenPos({pos.x + sz.x * x0, pos.y + sz.y * y0});
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 6});
+            if (ImGui::BeginChild("##quick_inner", {sz.x * (x1 - x0), sz.y * (y1 - y0)}, ImGuiChildFlags_None)) {
+                if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.status.c_str());
+                const bool host = view.mode == net::SessionMode::hosting;
+                if (view.connected()) {
+                    if (host && view.lobby.inMatch && nativeActionButton("Volver todos a la sala", assets, {220, 34}, true)) {
+                        session_.returnToLobby();
+                    }
+                    if (host && view.lobby.inMatch) ImGui::SameLine();
+                    if (nativeActionButton("Abrir sala", assets, {136, 34}, false)) setScreen(OverlayScreen::Lobby);
+                } else if (nativeActionButton("Multijugador LAN", assets, {195, 34}, true)) {
+                    setScreen(OverlayScreen::MultiplayerHub);
+                }
+                ImGui::SameLine();
+                if (nativeActionButton("Cerrar", assets, {110, 34}, false)) closeRequested = true;
+                ImGui::Spacing();
+                if (ImGui::BeginTabBar("coop")) {
+                    auto tabFlag = [&](int idx) -> ImGuiTabItemFlags {
+                        return requestedTab_ == idx ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                    };
+                    if (ImGui::BeginTabItem("Ajustes", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem("Red LAN", nullptr, tabFlag(1))) { browser(view, assets, true); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem("Jugadores y chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem("Debug / Hooks", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
+                    requestedTab_ = -1;
+                    ImGui::EndTabBar();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape)) closeRequested = true;
         }
         ImGui::End();
-        if (!show) setScreen(previousScreen_.exchange(OverlayScreen::None));
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+        if (closeRequested) setScreen(previousScreen_.exchange(OverlayScreen::None));
     }
 
     void hud(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
         const auto* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x - 16, viewport->WorkPos.y + 16},
                                 ImGuiCond_Always, {1, 0});
-        ImGui::SetNextWindowBgAlpha(0.75f);
+        ImGui::SetNextWindowBgAlpha(0.78f);
         constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
             ImGuiWindowFlags_NoNav;
@@ -1936,7 +2421,7 @@ private:
                 ImGui::ProgressBar(std::min(slot.health / 100.0f, 1.0f), {88, 4}, "");
                 ImGui::PopStyleColor();
                 ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kCyan);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kGreen);
                 ImGui::ProgressBar(std::min(slot.shields / 200.0f, 1.0f), {88, 4}, "");
                 ImGui::PopStyleColor();
             }
@@ -1977,9 +2462,10 @@ private:
     GameAssets nativeAssets_;
     ImFont* buttonFont_{};
     std::atomic<OverlayScreen> screen_{OverlayScreen::None}, previousScreen_{OverlayScreen::None};
-    std::atomic_bool rendering_{}, captureMouse_{}, nativePresentSeen_{}, f11Capture_{};
+    std::atomic_bool rendering_{}, captureMouse_{}, nativePresentSeen_{}, f11Capture_{}, customCursorReady_{};
     std::atomic_bool chatOpen_{}, chatEligible_{}, ignoreChatTriggerChar_{};
     std::atomic_bool openMultiplayerRequested_{}, nativeMultiplayerAvailable_{};
+    int hubSelected_{0};
     bool wasChatOpen_{}, forceChat_{}, wasInMatch_{}, wasMatchJoined_{}, wasConnected_{}, fallbackHovered_{}, showMenuFallback_{}, forceStart_{};
     bool profilePending_{};
     std::uint64_t nextProfileAt_{};

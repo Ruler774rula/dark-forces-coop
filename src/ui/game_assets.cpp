@@ -26,7 +26,7 @@ using Bytes = std::vector<std::uint8_t>;
 using Data = std::span<const std::uint8_t>;
 using Microsoft::WRL::ComPtr;
 constexpr std::size_t kEntryLimit = 32 * 1024 * 1024;
-constexpr ImWchar kGlyphs[]{0x20, 0xff, 0x2013, 0x2026, 0};
+constexpr ImWchar kGlyphs[]{0x20, 0xff, 0x2013, 0x2026, 0x2122, 0};
 
 bool fits(Data bytes, std::size_t offset, std::size_t length) {
     return offset <= bytes.size() && length <= bytes.size() - offset;
@@ -266,16 +266,45 @@ void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* devi
         fallback.SizePixels = 17;
         body = ImGui::GetIO().Fonts->AddFontDefault(&fallback);
     }
-    heading = font(zip, "fonts/Inter-Bold.otf", 29);
-    button = font(zip, "fonts/Inter-Bold.otf", 17);
+    titleFont = font(zip, "fonts/Inter-Bold.otf", 52);
+    menuItemFont = font(zip, "fonts/Inter-Bold.otf", 37);
+    barFont = font(zip, "fonts/Inter-Bold.otf", 26);
+    heading = font(zip, "fonts/Inter-Bold.otf", 22);
+    button = font(zip, "fonts/Inter-Bold.otf", 18);
     mono = font(zip, "fonts/RobotoMono-Bold.ttf", 16);
     ImGui::GetIO().FontDefault = body;
+
     title = png(zip, device, "gfx/TitleScreen.png");
     panel = png(zip, device, "gfx/menu/main_window.png");
+    vaultPanel = png(zip, device, "gfx/menu/vault_window.png");
+    greenPanel = png(zip, device, "gfx/menu/yesno/panel_green.png");
+    miniPopup = png(zip, device, "gfx/menu/mini-popup.png");
     dialog = png(zip, device, "gfx/menu/yesno/panel_dialog.png");
     cursor = png(zip, device, "gfx/jedi-cursor.png");
+    confirmBtn = png(zip, device, "gfx/menu/yesno/confirm_button.png");
+    confirmBtnHover = png(zip, device, "gfx/menu/yesno/confirm_button_hover.png");
+    confirmBtnPressed = png(zip, device, "gfx/menu/yesno/confirm_button_pressed.png");
+    arrowLeft = png(zip, device, "gfx/menu/arrow_left.png");
+    arrowLeftActive = png(zip, device, "gfx/menu/arrow_left_active.png");
+    arrowRight = png(zip, device, "gfx/menu/arrow_right.png");
+    arrowRightActive = png(zip, device, "gfx/menu/arrow_right_active.png");
+
     constexpr std::array paths{"gfx/menu/MISS_EASY.png", "gfx/menu/MISS_MED.png", "gfx/menu/MISS_HARD.png"};
     for (unsigned i = 0; i < paths.size(); ++i) difficulty[i] = png(zip, device, paths[i]);
+
+    unsigned rebelLoaded{};
+    for (unsigned i = 0; i < rebelCursor.size(); ++i) {
+        const auto num = std::to_string(i + 1);
+        const std::string bigPath = (i == 18) ? "gfx/menu/cursor19.png" : ("gfx/menu/CURSOR" + num + ".png");
+        const std::string smallPath = (i == 18) ? "gfx/menu/smallcursor19.png" : ("gfx/menu/SMALLCURSOR" + num + ".png");
+        rebelCursor[i] = png(zip, device, bigPath);
+        smallRebelCursor[i] = png(zip, device, smallPath);
+        if (rebelCursor[i].view) ++rebelLoaded;
+    }
+    Logger::instance().write(LogLevel::info,
+        "Native menu assets loaded: panel=" + std::to_string(panel.view ? 1 : 0) +
+        " vault=" + std::to_string(vaultPanel.view ? 1 : 0) +
+        " rebelFrames=" + std::to_string(rebelLoaded));
 
     D3D11_SAMPLER_DESC sampler{};
     sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;

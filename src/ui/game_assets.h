@@ -32,12 +32,19 @@ public:
     void drawCharacter(ImDrawList& draw, const CharacterFrame& frame, ImVec2 min, ImVec2 max,
                        std::uint32_t tint);
 
+    ImFont* titleFont{};
+    ImFont* menuItemFont{};
+    ImFont* barFont{};
     ImFont* heading{};
     ImFont* button{};
     ImFont* body{};
     ImFont* mono{};
-    GameTexture title, panel, dialog, cursor;
+    GameTexture title, panel, vaultPanel, greenPanel, miniPopup, dialog, cursor;
+    GameTexture confirmBtn, confirmBtnHover, confirmBtnPressed;
+    GameTexture arrowLeft, arrowLeftActive, arrowRight, arrowRightActive;
     std::array<GameTexture, 3> difficulty;
+    std::array<GameTexture, 19> rebelCursor;
+    std::array<GameTexture, 19> smallRebelCursor;
 
 private:
     struct Animation {
