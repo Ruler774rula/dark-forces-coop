@@ -203,6 +203,70 @@ GameTexture png(StoredZip& zip, ID3D11Device* device, std::string_view name) {
     return result;
 }
 
+// Removes the baked logo and Moldy Crow ship from gfx/TitleScreen.png in memory,
+// replacing that region seamlessly with the real blue starfield sampled from its edges
+// while keeping the glowing planet below untouched and DarkEX.kpf unmodified on disk.
+GameTexture cleanTitleBackground(StoredZip& zip, ID3D11Device* device) {
+    const auto bytes = zip.get("gfx/TitleScreen.png");
+    if (bytes.empty()) return {};
+    int w{}, h{};
+    auto* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
+    if (!rgba) return {};
+    if (w >= 1920 && h >= 1080) {
+        const float sxScale = static_cast<float>(w) / 3840.0f;
+        const float syScale = static_cast<float>(h) / 2160.0f;
+        const int x0 = static_cast<int>(1000.0f * sxScale);
+        const int x1 = std::min(w - 1, static_cast<int>(3420.0f * sxScale));
+        const int tileW = std::max(64, static_cast<int>(940.0f * sxScale));
+        const int srcX0 = static_cast<int>(36.0f * sxScale);
+        const int srcH = std::max(64, static_cast<int>(1040.0f * syScale));
+        const int yShift = static_cast<int>(317.0f * syScale);
+        const int feather = std::max(12, static_cast<int>(34.0f * syScale));
+        const int yBase = static_cast<int>(1118.0f * syScale);
+        const int yRight = static_cast<int>(1152.0f * syScale);
+        const int xRightStart = static_cast<int>(2320.0f * sxScale);
+        const int xRightEnd = static_cast<int>(2680.0f * sxScale);
+
+        Bytes orig(rgba, rgba + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+        for (int x = x0; x < x1; ++x) {
+            const float rightT = std::clamp(float(x - xRightStart) / float(std::max(1, xRightEnd - xRightStart)), 0.0f, 1.0f);
+            const int yEnd = std::min(h, static_cast<int>(yBase + (yRight - yBase) * rightT));
+            float ax = 1.0f;
+            if (x < x0 + feather) ax = std::min(ax, float(x - x0) / float(feather));
+            if (x > x1 - feather) ax = std::min(ax, float(x1 - x) / float(feather));
+            const int rel = x - x0;
+            const int tile = rel / tileW;
+            int tx = rel % tileW;
+            if (tile & 1) tx = tileW - 1 - tx;
+            const int sx = std::clamp(srcX0 + tx, 0, w - 1);
+            for (int y = 0; y < yEnd; ++y) {
+                const float ay = (y < yEnd - feather) ? 1.0f : std::max(0.0f, float(yEnd - y) / float(feather));
+                const float a = ax * ay;
+                if (a <= 0.0f) continue;
+                const int sy = (y + tile * yShift) % srcH;
+                const auto srcIdx = (static_cast<std::size_t>(sy) * w + sx) * 4;
+                const auto dstIdx = (static_cast<std::size_t>(y) * w + x) * 4;
+                if (a >= 0.999f) {
+                    rgba[dstIdx + 0] = orig[srcIdx + 0];
+                    rgba[dstIdx + 1] = orig[srcIdx + 1];
+                    rgba[dstIdx + 2] = orig[srcIdx + 2];
+                    rgba[dstIdx + 3] = 255;
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        const float d = static_cast<float>(orig[dstIdx + c]);
+                        const float s = static_cast<float>(orig[srcIdx + c]);
+                        rgba[dstIdx + c] = static_cast<std::uint8_t>(std::clamp(d + (s - d) * a, 0.0f, 255.0f));
+                    }
+                    rgba[dstIdx + 3] = 255;
+                }
+            }
+        }
+    }
+    auto result = makeTexture(device, rgba, static_cast<unsigned>(w), static_cast<unsigned>(h));
+    stbi_image_free(rgba);
+    return result;
+}
+
 ImFont* font(StoredZip& zip, std::string_view name, float pixels) {
     auto bytes = zip.get(name);
     if (bytes.empty()) return nullptr;
@@ -274,7 +338,7 @@ void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* devi
     mono = font(zip, "fonts/RobotoMono-Bold.ttf", 16);
     ImGui::GetIO().FontDefault = body;
 
-    title = png(zip, device, "gfx/TitleScreen.png");
+    title = cleanTitleBackground(zip, device);
     panel = png(zip, device, "gfx/menu/main_window.png");
     vaultPanel = png(zip, device, "gfx/menu/vault_window.png");
     greenPanel = png(zip, device, "gfx/menu/yesno/panel_green.png");

@@ -684,6 +684,10 @@ private:
                 int open = 1;
                 ss >> open;
                 openSettingsPopup_ = (open != 0);
+            } else if (verb == "playerpopup") {
+                int slot = -1;
+                ss >> slot;
+                openPlayerPopupSlot_ = slot;
             } else if (verb == "click") {
                 if (auto* sdl = GetModuleHandleW(L"SDL2.dll")) {
                     using PushEventFn = int (*)(void*);
@@ -811,13 +815,6 @@ private:
         return ok;
     }
 
-    static bool hasTeammates(const net::SessionView& view) {
-        for (std::size_t id = 0; id < net::kMaxPlayers; ++id) {
-            if (id != view.localId && view.lobby.slots[id].occupied) return true;
-        }
-        return false;
-    }
-
     void drawUiFrame(GameAssets& assets) {
         const auto view = session_.view();
         const auto local = manager_.local();
@@ -861,7 +858,6 @@ private:
         } else if (screen != OverlayScreen::None) {
             fullScreen(screen, view, local, assets);
         } else {
-            if (playing && (hasTeammates(view) || local.missionComplete)) hud(view, local);
             if (playing || forceChat_) cornerChat(view);
             if (showMenuFallback_) menuFallback();
         }
@@ -1388,9 +1384,9 @@ private:
         if (assets) {
             if (const auto* crest = rebelIcon(*assets, true)) {
                 const auto p = ImGui::GetCursorScreenPos();
-                const float iconSz = 18.0f;
+                const float iconSz = 19.0f;
                 draw.AddImage(textureId(*crest), {p.x, p.y + 2.0f}, {p.x + iconSz, p.y + 2.0f + iconSz});
-                ImGui::Dummy({iconSz + 4.0f, 0.0f});
+                ImGui::Dummy({iconSz + 7.0f, 0.0f});
                 ImGui::SameLine(0.0f, 0.0f);
             }
         }
@@ -1403,7 +1399,32 @@ private:
         if (assets && assets->heading) ImGui::PopFont();
         const auto min = ImGui::GetCursorScreenPos();
         draw.AddLine(min, {min.x + ImGui::GetContentRegionAvail().x, min.y}, kNativeGreenBar, 2.0f);
-        ImGui::Dummy({0, 4});
+        ImGui::Dummy({0, 6});
+    }
+
+    bool nativeDangerButton(const char* label, const GameAssets& assets, ImVec2 size = {0, 36}) {
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float w = size.x < 0.0f ? std::max(40.0f, availW) : size.x;
+        const float h = size.y <= 0.0f ? 36.0f : size.y;
+        const auto pos = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton(label, {w, h});
+        const bool hovered = ImGui::IsItemHovered();
+        const bool active = ImGui::IsItemActive();
+        auto& draw = *ImGui::GetWindowDrawList();
+        const ImVec2 end{pos.x + w, pos.y + h};
+        const ImU32 fill = active ? IM_COL32(130, 18, 18, 255)
+                         : hovered ? IM_COL32(172, 24, 24, 255)
+                         : IM_COL32(78, 14, 14, 245);
+        draw.AddRectFilled(pos, end, fill, 2.0f);
+        draw.AddRect(pos, end, hovered ? IM_COL32(255, 72, 72, 255) : IM_COL32(175, 42, 42, 230), 2.0f, 0, 1.8f);
+        ImFont* font = assets.button ? assets.button : ImGui::GetFont();
+        const float fontSize = font->FontSize;
+        const char* hash = std::strstr(label, "##");
+        const std::string visible = hash ? std::string(label, hash) : std::string(label);
+        const auto ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, visible.c_str());
+        drawShadowText(draw, font, fontSize, {pos.x + (w - ts.x) * 0.5f, pos.y + (h - ts.y) * 0.5f},
+                       kNativeWhite, visible.c_str(), 1.5f);
+        return pressed;
     }
 
     bool nativeActionButton(const char* label, const GameAssets& assets, ImVec2 size = {0, 42}, bool highlight = false) {
@@ -1688,66 +1709,186 @@ private:
 
     void lobbyRoster(const net::SessionView& view, const GameAssets& assets, bool host) {
         groupTitle("JUGADORES", &assets);
-        const auto rowHeight = std::clamp(ImGui::GetContentRegionAvail().y / 8.0f - ImGui::GetStyle().ItemSpacing.y,
+        const float spacingY = 6.0f;
+        const auto rowHeight = std::clamp((ImGui::GetContentRegionAvail().y - spacingY * 7.0f) / 8.0f,
                                           46.0f, 64.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 4});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6, 2});
+        if (inspectSlot_ >= 0 && (inspectSlot_ >= static_cast<int>(view.lobby.slots.size()) ||
+                                  !view.lobby.slots[inspectSlot_].occupied)) {
+            inspectSlot_ = -1;
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12, 6});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8, spacingY});
+        const int pendingPopup = std::exchange(openPlayerPopupSlot_, -1);
         for (std::size_t id = 0; id < view.lobby.slots.size(); ++id) {
             const auto& slot = view.lobby.slots[id];
-            ImGui::PushID(static_cast<int>(id));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                slot.occupied ? ImVec4{0.000f, 0.145f, 0.000f, 0.94f}
-                              : ImVec4{0.000f, 0.075f, 0.000f, 0.72f});
-            if (ImGui::BeginChild("jugador", {0, rowHeight}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
+            const int slotId = static_cast<int>(id);
+            const bool isSelected = (selectedRosterSlot_ == slotId && ImGui::IsPopupOpen("Opciones de jugador"));
+            const bool isHoveredPrev = (hoveredRosterSlot_ == slotId);
+            ImGui::PushID(slotId);
+            const ImVec4 bg = !slot.occupied ? ImVec4{0.000f, 0.070f, 0.000f, 0.68f}
+                            : (isSelected || isHoveredPrev) ? ImVec4{0.000f, 0.300f, 0.000f, 0.96f}
+                            : ImVec4{0.000f, 0.145f, 0.000f, 0.92f};
+            const ImVec4 border = (slot.occupied && (isSelected || isHoveredPrev))
+                                ? ImVec4{0.18f, 0.86f, 0.22f, 1.0f}
+                                : ImGui::GetStyleColorVec4(ImGuiCol_Border);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+            ImGui::PushStyleColor(ImGuiCol_Border, border);
+            const auto cardPos = ImGui::GetCursorScreenPos();
+            if (ImGui::BeginChild("jugador", {0, rowHeight}, ImGuiChildFlags_Borders,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
                 if (assets.mono) ImGui::PushFont(assets.mono);
                 ImGui::TextColored(kMutedGreen, "%02u", unsigned(id + 1));
                 if (assets.mono) ImGui::PopFont();
-                ImGui::SameLine();
+                ImGui::SameLine(0.0f, 10.0f);
                 if (slot.occupied) {
                     const auto tint = color(slot.identity.color);
                     const auto p = ImGui::GetCursorScreenPos();
-                    ImGui::GetWindowDrawList()->AddCircleFilled({p.x + 5, p.y + 8}, 4.5f,
-                        ImGui::ColorConvertFloat4ToU32(tint));
-                    ImGui::Dummy({11, 0});
-                    ImGui::SameLine();
+                    auto& draw = *ImGui::GetWindowDrawList();
+                    draw.AddCircleFilled({p.x + 5.0f, p.y + 8.5f}, 4.5f, ImGui::ColorConvertFloat4ToU32(tint));
+                    ImGui::Dummy({13.0f, 0.0f});
+                    ImGui::SameLine(0.0f, 6.0f);
                     const auto* badge = id == net::kHostId ? "HOST" : slot.lobbyReady ? "LISTO" : "ESPERANDO";
                     const float badgeWidth = ImGui::CalcTextSize(badge).x;
-                    const float nameWidth = std::max(28.0f, ImGui::GetContentRegionAvail().x - badgeWidth - 8);
+                    const float nameWidth = std::max(36.0f, ImGui::GetContentRegionAvail().x - badgeWidth - 12.0f);
                     const auto textPos = ImGui::GetCursorScreenPos();
                     const auto textHeight = ImGui::GetTextLineHeight();
-                    auto& draw = *ImGui::GetWindowDrawList();
                     draw.PushClipRect(textPos, {textPos.x + nameWidth, textPos.y + textHeight}, true);
                     draw.AddText(textPos, ImGui::ColorConvertFloat4ToU32(tint), slot.identity.name.c_str());
                     draw.PopClipRect();
                     ImGui::Dummy({nameWidth, textHeight});
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", slot.identity.name.c_str());
-                    ImGui::SameLine();
+                    ImGui::SameLine(0.0f, 10.0f);
                     ImGui::TextColored(id == net::kHostId ? kAmber : slot.lobbyReady ? kGreen :
                         ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", badge);
-                    ImGui::TextColored(kMutedGreen, "%s", kCharacters[slot.identity.sprite]);
-                    ImGui::SameLine();
+
+                    // Second line: character name on the left, ping cleanly aligned on the right.
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1.0f);
+                    char pingBuf[24];
+                    std::snprintf(pingBuf, sizeof(pingBuf), "%u ms", unsigned(slot.pingMs));
                     if (assets.mono) ImGui::PushFont(assets.mono);
-                    ImGui::TextDisabled("%u ms", unsigned(slot.pingMs));
+                    const float pingW = ImGui::CalcTextSize(pingBuf).x;
                     if (assets.mono) ImGui::PopFont();
-                    if (host && id != net::kHostId) {
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Expulsar")) session_.kick(static_cast<std::uint8_t>(id), "Expulsado por el anfitrión");
+                    ImGui::TextColored(kMutedGreen, "%s", kCharacters[slot.identity.sprite]);
+                    ImGui::SameLine(std::max(120.0f, ImGui::GetWindowContentRegionMax().x - pingW - 2.0f));
+                    if (assets.mono) ImGui::PushFont(assets.mono);
+                    ImGui::TextDisabled("%s", pingBuf);
+                    if (assets.mono) ImGui::PopFont();
+
+                    const bool cardHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                    if (cardHovered) {
+                        hoveredRosterSlot_ = slotId;
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::SetTooltip("Clic para opciones de %s", slot.identity.name.c_str());
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                            selectedRosterSlot_ = slotId;
+                            playerPopupPos_ = {cardPos.x + ImGui::GetWindowWidth() * 0.42f, cardPos.y + rowHeight * 0.7f};
+                            openPlayerPopupNow_ = true;
+                        }
+                    } else if (hoveredRosterSlot_ == slotId) {
+                        hoveredRosterSlot_ = -1;
+                    }
+                    if (pendingPopup == slotId) {
+                        selectedRosterSlot_ = slotId;
+                        playerPopupPos_ = {cardPos.x + ImGui::GetWindowWidth() * 0.45f, cardPos.y + rowHeight * 0.65f};
+                        openPlayerPopupNow_ = true;
                     }
                 } else {
                     ImGui::TextDisabled("Libre");
                 }
             }
             ImGui::EndChild();
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(2);
             ImGui::PopID();
         }
         ImGui::PopStyleVar(2);
+
+        if (std::exchange(openPlayerPopupNow_, false)) {
+            ImGui::OpenPopup("Opciones de jugador");
+        }
+
+        if (selectedRosterSlot_ >= 0 && selectedRosterSlot_ < static_cast<int>(view.lobby.slots.size())) {
+            const auto& target = view.lobby.slots[selectedRosterSlot_];
+            const auto* vp = ImGui::GetMainViewport();
+            const float popW = 310.0f;
+            const ImVec2 clampedPos{
+                std::clamp(playerPopupPos_.x, vp->Pos.x + 16.0f, vp->Pos.x + vp->Size.x - popW - 16.0f),
+                std::clamp(playerPopupPos_.y, vp->Pos.y + 16.0f, vp->Pos.y + vp->Size.y - 290.0f)
+            };
+            ImGui::SetNextWindowPos(clampedPos, ImGuiCond_Appearing);
+            ImGui::SetNextWindowSize({popW, 0.0f}, ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {16, 14});
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8, 8});
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2.0f);
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, {0.000f, 0.135f, 0.000f, 0.98f});
+            ImGui::PushStyleColor(ImGuiCol_Border, {0.16f, 0.72f, 0.20f, 1.0f});
+            if (ImGui::BeginPopup("Opciones de jugador")) {
+                if (!target.occupied) {
+                    ImGui::CloseCurrentPopup();
+                } else {
+                    const auto tint = color(target.identity.color);
+                    const bool isHostSlot = (selectedRosterSlot_ == static_cast<int>(net::kHostId));
+                    const bool isSelf = (selectedRosterSlot_ == static_cast<int>(view.localId));
+                    if (const auto* crest = rebelIcon(assets, true)) {
+                        const auto cp = ImGui::GetCursorScreenPos();
+                        ImGui::GetWindowDrawList()->AddImage(textureId(*crest), {cp.x, cp.y + 2}, {cp.x + 18, cp.y + 20});
+                        ImGui::Dummy({22, 0});
+                        ImGui::SameLine(0, 4);
+                    }
+                    if (assets.button) ImGui::PushFont(assets.button);
+                    ImGui::TextColored(tint, "%s", target.identity.name.c_str());
+                    if (assets.button) ImGui::PopFont();
+                    ImGui::TextColored(kMutedGreen, "%s  ·  %u ms  ·  %s",
+                        kCharacters[target.identity.sprite], unsigned(target.pingMs),
+                        isHostSlot ? "HOST" : target.lobbyReady ? "LISTO" : "ESPERANDO");
+                    const auto lineMin = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddLine(lineMin,
+                        {lineMin.x + ImGui::GetContentRegionAvail().x, lineMin.y}, kNativeGreenBar, 1.5f);
+                    ImGui::Dummy({0, 4});
+
+                    if (!isSelf) {
+                        const bool inspecting = (inspectSlot_ == selectedRosterSlot_);
+                        if (nativeActionButton(inspecting ? "Volver a mi personaje" : "Ver personaje", assets, {-1, 34}, true)) {
+                            inspectSlot_ = inspecting ? -1 : selectedRosterSlot_;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    if (nativeActionButton("Mencionar en chat", assets, {-1, 34}, false)) {
+                        std::snprintf(chat_, sizeof(chat_), "@%s ", target.identity.name.c_str());
+                        focusLobbyChat_ = true;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (nativeActionButton("Copiar nombre", assets, {-1, 34}, false)) {
+                        ImGui::SetClipboardText(target.identity.name.c_str());
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (host && !isHostSlot) {
+                        if (nativeDangerButton("Expulsar de la sala", assets, {-1, 36})) {
+                            session_.kick(static_cast<std::uint8_t>(selectedRosterSlot_), "Expulsado por el anfitrión");
+                            if (inspectSlot_ == selectedRosterSlot_) inspectSlot_ = -1;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    if (nativeActionButton("Cerrar", assets, {-1, 32}, false) ||
+                        (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar(3);
+        }
     }
 
-    void characterPreview(GameAssets& assets) {
+    void characterPreview(const net::SessionView& view, GameAssets& assets) {
+        const bool inspecting = inspectSlot_ >= 0 && inspectSlot_ < static_cast<int>(view.lobby.slots.size()) &&
+                                view.lobby.slots[inspectSlot_].occupied;
+        const std::uint8_t displaySprite = inspecting ? view.lobby.slots[inspectSlot_].identity.sprite
+                                                      : config_.identity.sprite;
+        const ImVec4 displayTint = inspecting ? color(view.lobby.slots[inspectSlot_].identity.color) : tint_;
+
         const auto p = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float height = std::clamp(ImGui::GetContentRegionAvail().y - 196.0f, 118.0f, 290.0f);
+        const float height = std::clamp(ImGui::GetContentRegionAvail().y - (inspecting ? 236.0f : 210.0f), 118.0f, 275.0f);
         const ImVec2 end{p.x + width, p.y + height};
         auto& draw = *ImGui::GetWindowDrawList();
         draw.AddRectFilled(p, end, IM_COL32(0, 18, 0, 255), 2);
@@ -1759,7 +1900,7 @@ private:
         for (float y = p.y + 10; y < end.y; y += 20) draw.AddLine({p.x, y}, {end.x, y}, grid);
         draw.AddEllipse({center.x, end.y - height * 0.13f}, {width * 0.27f, height * 0.068f},
                         IM_COL32(36, 200, 44, 120), 0, 2.0f);
-        if (const auto* frame = assets.character(config_.identity.sprite, previewPose_, previewDirection_,
+        if (const auto* frame = assets.character(displaySprite, previewPose_, previewDirection_,
                                                   ImGui::GetTime() - previewStarted_)) {
             const float resolution = frame->pointSampled ? 1.0f : 2.0f;
             const float w = frame->texture.width / resolution;
@@ -1769,7 +1910,8 @@ private:
             const float scale = std::min(height * 0.80f / canvasH, width * 0.80f / canvasW);
             const ImVec2 min{center.x + (frame->offsetX - frame->canvasLeft - canvasW * 0.5f) * scale,
                 end.y - height * 0.13f + (frame->offsetY - frame->canvasBottom) * scale};
-            const ImVec4 tint{0.29f + tint_.x * 0.71f, 0.29f + tint_.y * 0.71f, 0.29f + tint_.z * 0.71f, 1};
+            const ImVec4 tint{0.29f + displayTint.x * 0.71f, 0.29f + displayTint.y * 0.71f,
+                              0.29f + displayTint.z * 0.71f, 1};
             assets.drawCharacter(draw, *frame, min, {min.x + w * scale, min.y + h * scale},
                                  ImGui::ColorConvertFloat4ToU32(tint));
         } else {
@@ -1778,18 +1920,24 @@ private:
         draw.PopClipRect();
         draw.AddRect(p, end, kNativeGreenBorder, 2, 0, 1.5f);
         ImGui::Dummy({width, height});
+        if (inspecting) {
+            ImGui::TextColored(kAmber, "Inspeccionando: %s", view.lobby.slots[inspectSlot_].identity.name.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Mi personaje")) inspectSlot_ = -1;
+        }
     }
 
     void lobbyProfile(const net::SessionView& view, GameAssets& assets) {
         groupTitle("PERSONAJE", &assets);
-        characterPreview(assets);
+        characterPreview(view, assets);
+        ImGui::Dummy({0, 3});
         if (nativeArrowButton("##rotL", assets, true, 26.0f)) previewDirection_ = (previewDirection_ + 7) % 8;
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(kMutedGreen, "Rotar");
         ImGui::SameLine();
         if (nativeArrowButton("##rotR", assets, false, 26.0f)) previewDirection_ = (previewDirection_ + 1) % 8;
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, 12.0f);
         constexpr std::array poses{"Quieto", "Caminar", "Disparar"};
         auto pose = static_cast<int>(previewPose_);
         ImGui::SetNextItemWidth(std::max(105.0f, ImGui::GetContentRegionAvail().x));
@@ -1797,12 +1945,14 @@ private:
             previewPose_ = static_cast<unsigned>(pose);
             previewStarted_ = ImGui::GetTime();
         }
+        ImGui::Dummy({0, 2});
         ImGui::BeginDisabled(view.lobby.inMatch);
-        ImGui::SetNextItemWidth(-70);
+        ImGui::SetNextItemWidth(-74);
         bool changed = ImGui::InputText("Nombre", name_, sizeof(name_));
         const auto sprite = config_.identity.sprite;
         if (nativeArrowButton("##charL", assets, true, 26.0f)) {
             config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacters.size() - 1) % kCharacters.size());
+            inspectSlot_ = -1;
         }
         ImGui::SameLine();
         const float labelSpace = std::max(80.0f, ImGui::GetContentRegionAvail().x - 36.0f);
@@ -1816,8 +1966,10 @@ private:
         ImGui::SameLine();
         if (nativeArrowButton("##charR", assets, false, 26.0f)) {
             config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacters.size());
+            inspectSlot_ = -1;
         }
         changed |= sprite != config_.identity.sprite;
+        ImGui::Dummy({0, 2});
         struct Preset { const char* name; net::Color rgb; };
         constexpr std::array<Preset, 8> presets{{
             {"Azul Rebelde", {70, 145, 242}}, {"Ámbar Jedi", {246, 184, 82}},
@@ -1826,18 +1978,23 @@ private:
             {"Naranja Piloto", {240, 129, 59}}, {"Blanco Storm", {239, 242, 247}}
         }};
         const float swatch = std::clamp((ImGui::GetContentRegionAvail().x - 7 * ImGui::GetStyle().ItemSpacing.x) / 8,
-                                        13.0f, 28.0f);
+                                        13.0f, 30.0f);
         for (std::size_t i = 0; i < presets.size(); ++i) {
             if (i) ImGui::SameLine();
             ImGui::PushID(static_cast<int>(i));
-            if (ImGui::ColorButton("##tono", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 22})) {
+            if (ImGui::ColorButton("##tono", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 24})) {
                 tint_ = color(presets[i].rgb);
+                inspectSlot_ = -1;
                 changed = true;
             }
             ImGui::SetItemTooltip("%s", presets[i].name);
             ImGui::PopID();
         }
-        changed |= ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs);
+        ImGui::Dummy({0, 2});
+        if (ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs)) {
+            inspectSlot_ = -1;
+            changed = true;
+        }
         ImGui::EndDisabled();
         if (changed) profilePending_ = true;
         const auto now = net::monotonicMilliseconds();
@@ -1852,13 +2009,16 @@ private:
     }
 
     void lobbyChat(const net::SessionView& view) {
-        if (ImGui::BeginChild("chat history", {0, -ImGui::GetFrameHeightWithSpacing()}, ImGuiChildFlags_Borders)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 8});
+        if (ImGui::BeginChild("chat history", {0, -ImGui::GetFrameHeightWithSpacing() - 4.0f}, ImGuiChildFlags_Borders)) {
             const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 3;
             for (const auto& line : view.chat) chatLine(line);
             if (atBottom) ImGui::SetScrollHereY(1);
         }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
         ImGui::SetNextItemWidth(-1);
+        if (std::exchange(focusLobbyChat_, false)) ImGui::SetKeyboardFocusHere();
         if (ImGui::InputTextWithHint("##mensaje", "Escribe un mensaje · Enter para enviar", chat_, sizeof(chat_),
                                    ImGuiInputTextFlags_EnterReturnsTrue) &&
             chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
@@ -1988,22 +2148,25 @@ private:
         const int count = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
             [](const net::Slot& slot) { return slot.occupied; }));
         const auto& ownSlot = view.lobby.slots[view.localId];
-        const float buttonsHeight = view.lobby.inMatch ? 88.0f : 64.0f;
+        const float buttonsHeight = view.lobby.inMatch ? 90.0f : 68.0f;
         const auto avail = ImGui::GetContentRegionAvail();
-        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float gap = 14.0f;
         const float width = (avail.x - 2 * gap) / 3.0f;
         const float height = std::max(140.0f, avail.y - buttonsHeight);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.000f, 0.088f, 0.000f, 0.85f});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {16, 14});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10, 8});
         if (ImGui::BeginChild("Jugadores", {width, height}, ImGuiChildFlags_Borders)) lobbyRoster(view, assets, host);
         ImGui::EndChild();
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, gap);
         if (ImGui::BeginChild("Perfil", {width, height}, ImGuiChildFlags_Borders)) lobbyProfile(view, assets);
         ImGui::EndChild();
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, gap);
         if (ImGui::BeginChild("Misión y chat", {0, height}, ImGuiChildFlags_Borders)) lobbyMission(view, assets, host, count);
         ImGui::EndChild();
+        ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
-        ImGui::Spacing();
+        ImGui::Dummy({0, 6});
         if (view.lobby.inMatch) {
             ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s", kMissions[view.lobby.levelIndex]);
             if (nativeActionButton(view.matchJoined ? "Continuar partida" : "Unirse a la partida", assets, {245, 42}, true)) {
@@ -2183,7 +2346,7 @@ private:
             const float y1Ratio = isVault ? 0.918f : 0.886f;
             const ImVec2 innerMin{frameMin.x + frameW * x0Ratio, frameMin.y + frameH * y0Ratio};
             const ImVec2 innerSz{frameW * (x1Ratio - x0Ratio), frameH * (y1Ratio - y0Ratio)};
-            const float pad = isHub ? 8.0f * scale : 14.0f * scale;
+            const float pad = isHub ? 8.0f * scale : 20.0f * scale;
 
             ImGui::SetCursorScreenPos({innerMin.x + pad, innerMin.y + pad});
             ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
@@ -2219,8 +2382,30 @@ private:
 
     static void chatLine(const net::SessionChatLine& line) {
         ImGui::TextColored(color(line.color), "%s:", line.name.c_str());
-        ImGui::SameLine(0, 5);
+        ImGui::SameLine(0, 6);
         ImGui::TextWrapped("%s", line.text.c_str());
+    }
+
+    static void chatLineOverlay(const net::SessionChatLine& line, float maxWidth) {
+        auto& draw = *ImGui::GetWindowDrawList();
+        auto* font = ImGui::GetFont();
+        const float fontSize = ImGui::GetFontSize();
+        const auto pos = ImGui::GetCursorScreenPos();
+        const std::string prefix = line.name + ": ";
+        const auto prefixSz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, prefix.c_str());
+        const float wrapW = std::max(80.0f, maxWidth - prefixSz.x);
+        const auto textSz = font->CalcTextSizeA(fontSize, FLT_MAX, wrapW, line.text.c_str());
+        const float lineH = std::max(prefixSz.y, textSz.y);
+
+        const ImU32 nameCol = ImGui::ColorConvertFloat4ToU32(color(line.color));
+        draw.AddText(font, fontSize, {pos.x + 1.5f, pos.y + 1.5f}, IM_COL32(0, 0, 0, 235), prefix.c_str());
+        draw.AddText(font, fontSize, pos, nameCol, prefix.c_str());
+        const ImVec2 msgPos{pos.x + prefixSz.x, pos.y};
+        draw.AddText(font, fontSize, {msgPos.x + 1.5f, msgPos.y + 1.5f}, IM_COL32(0, 0, 0, 235),
+                     line.text.c_str(), nullptr, wrapW);
+        draw.AddText(font, fontSize, msgPos, IM_COL32(242, 248, 242, 255),
+                     line.text.c_str(), nullptr, wrapW);
+        ImGui::Dummy({std::min(maxWidth, prefixSz.x + textSz.x), lineH + 2.0f});
     }
 
     void cornerChat(const net::SessionView& view) {
@@ -2230,22 +2415,36 @@ private:
         const float fade = typing ? 1.0f : 1.0f - std::clamp((float(age) - 8500.0f) / 1500.0f, 0.0f, 1.0f);
         if (fade <= 0) return;
         const auto* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos({viewport->WorkPos.x + 18, viewport->WorkPos.y + viewport->WorkSize.y - 196},
+        const float scale = std::clamp(viewport->Size.y / 1080.0f, 0.65f, 1.5f);
+        // Keep chat well above the bottom-left health/shield HUD dial.
+        const float bottomOffset = std::clamp(272.0f * scale, 185.0f, 340.0f);
+        const float chatWidth = std::min(580.0f, viewport->WorkSize.x * 0.56f);
+        ImGui::SetNextWindowPos({viewport->WorkPos.x + 22.0f * scale,
+                                 viewport->WorkPos.y + viewport->WorkSize.y - bottomOffset},
                                ImGuiCond_Always, {0, 1});
-        ImGui::SetNextWindowSize({std::min(570.0f, viewport->WorkSize.x * 0.58f), 0});
-        ImGui::SetNextWindowBgAlpha(0.80f);
+        ImGui::SetNextWindowSize({chatWidth, 0});
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, typing ? ImVec2{12, 10} : ImVec2{6, 4});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, typing ? 1.0f : 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg,
+            typing ? ImVec4{0.000f, 0.122f, 0.000f, 0.84f} : ImVec4{0, 0, 0, 0});
         const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_AlwaysAutoResize | (typing ? ImGuiWindowFlags_None :
-                ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+                (ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs |
+                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav));
         if (ImGui::Begin("##chat en partida", nullptr, flags)) {
             const auto skip = view.chat.size() > 6 ? view.chat.size() - 6 : 0;
-            for (std::size_t i = skip; i < view.chat.size(); ++i) chatLine(view.chat[i]);
+            const float availW = ImGui::GetContentRegionAvail().x;
+            for (std::size_t i = skip; i < view.chat.size(); ++i) {
+                if (typing) chatLine(view.chat[i]);
+                else chatLineOverlay(view.chat[i], availW);
+            }
             if (typing) {
                 if (!wasChatOpen_) {
                     ImGui::SetWindowFocus();
                     ImGui::SetKeyboardFocusHere();
                 }
+                ImGui::Dummy({0, 4});
                 const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
                 ImGui::SetNextItemWidth(-1);
                 const bool submit = ImGui::InputTextWithHint("##chat", "Chat · Enter enviar / Esc cancelar",
@@ -2260,7 +2459,8 @@ private:
             }
         }
         ImGui::End();
-        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(3);
     }
 
     void debugTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
@@ -2393,42 +2593,6 @@ private:
         if (closeRequested) setScreen(previousScreen_.exchange(OverlayScreen::None));
     }
 
-    void hud(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
-        const auto* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x - 16, viewport->WorkPos.y + 16},
-                                ImGuiCond_Always, {1, 0});
-        ImGui::SetNextWindowBgAlpha(0.78f);
-        constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-            ImGuiWindowFlags_NoNav;
-        if (ImGui::Begin("##coop-hud", nullptr, flags)) {
-            if (local.missionComplete) {
-                ImGui::TextColored(kAmber, "MISIÓN COMPLETADA · F9: Siguiente misión");
-                ImGui::Separator();
-            }
-            for (std::size_t id = 0; id < net::kMaxPlayers; ++id) {
-                const auto& slot = view.lobby.slots[id];
-                if (!slot.occupied || id == view.localId) continue;
-                const auto dot = ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddCircleFilled({dot.x + 4, dot.y + 6}, 4,
-                    ImGui::ColorConvertFloat4ToU32(color(slot.identity.color)));
-                ImGui::Dummy({8, 8});
-                ImGui::SameLine();
-                ImGui::Text("%s", slot.identity.name.c_str());
-                ImGui::SameLine(145);
-                ImGui::TextDisabled("%s", !slot.ready ? "Cargando" : slot.alive ? "Vivo" : "Muerto");
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAmber);
-                ImGui::ProgressBar(std::min(slot.health / 100.0f, 1.0f), {88, 4}, "");
-                ImGui::PopStyleColor();
-                ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kGreen);
-                ImGui::ProgressBar(std::min(slot.shields / 200.0f, 1.0f), {88, 4}, "");
-                ImGui::PopStyleColor();
-            }
-        }
-        ImGui::End();
-    }
-
     static inline std::atomic<Impl*> active_{};
     static inline Present realPresent_{};
     static inline Resize realResize_{};
@@ -2466,6 +2630,9 @@ private:
     std::atomic_bool chatOpen_{}, chatEligible_{}, ignoreChatTriggerChar_{};
     std::atomic_bool openMultiplayerRequested_{}, nativeMultiplayerAvailable_{};
     int hubSelected_{0};
+    int hoveredRosterSlot_{-1}, selectedRosterSlot_{-1}, inspectSlot_{-1}, openPlayerPopupSlot_{-1};
+    bool openPlayerPopupNow_{}, focusLobbyChat_{};
+    ImVec2 playerPopupPos_{};
     bool wasChatOpen_{}, forceChat_{}, wasInMatch_{}, wasMatchJoined_{}, wasConnected_{}, fallbackHovered_{}, showMenuFallback_{}, forceStart_{};
     bool profilePending_{};
     std::uint64_t nextProfileAt_{};
