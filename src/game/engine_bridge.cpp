@@ -876,6 +876,13 @@ public:
             Enemy& enemy = enemies_[state.enemyNetId];
             if (!enemy.obj || enemy.killed) continue;
             if (state.hp == 0) {
+                // Snap to the host's final position before triggering death so corpses/wreckage
+                // (e.g. dedmouse.fme) spawn at the exact same spot as on the host.
+                enemy.obj->pos = toFx(state.pos);
+                if (RSector* sector = sectorAt(state.sectorId); sector && sector != enemy.obj->sector) {
+                    Suppress guard(*this);
+                    f_.sectorAddObject(sector, enemy.obj);
+                }
                 killEnemy(enemy);
                 continue;
             }
@@ -1506,8 +1513,17 @@ private:
     void killEnemy(Enemy& enemy) {
         enemy.killed = true;
         Suppress guard(*this);
-        if (enemy.actor) enemy.actor->flags &= ~1u; // a sleeping actor never plays its death
-        f_.objectSendMessage(enemy.obj, sdk::Msg::kInstantKill, enemyHandler(enemy));
+        if (enemy.actor) {
+            enemy.actor->flags &= ~1u; // a sleeping actor never plays its death
+            f_.objectSendMessage(enemy.obj, sdk::Msg::kInstantKill, enemyHandler(enemy));
+        } else {
+            // Non-Actor enemies (Mousebot, Turret, Welder, bosses) ignore Msg::kInstantKill (0x18)
+            // and handle death via Msg::kExplosion (0x17), which spawns their destroyed sprite (e.g. dedmouse.fme).
+            *g_.msgArg1 = 10000 << 16;
+            *g_.msgArg2 = 0;
+            if (g_.explosionPos) *g_.explosionPos = enemy.obj->pos;
+            f_.objectSendMessage(enemy.obj, sdk::Msg::kExplosion, nullptr);
+        }
     }
 
     int stopIndex(const sdk::InfElevator* e) const {
