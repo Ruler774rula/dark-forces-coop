@@ -3,6 +3,7 @@
 #include "test_framework.h"
 
 #include "common/pattern_scanner.h"
+#include "game/engine_interface.h"
 #include "net/protocol.h"
 #include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
@@ -147,6 +148,8 @@ const std::vector<const sdk::Pattern*>& keyFunctions() {
         &sdk::pat::WeaponSetImmediate, &sdk::pat::HudMessage, &sdk::pat::ElevatorUpdatePosition,
         &sdk::pat::ElevatorStartMoving, &sdk::pat::ActorHandleMessage, &sdk::pat::ActorDamageFunc,
         &sdk::pat::PlayerTask,
+        &sdk::pat::AutomapDrawPlayer, &sdk::pat::AutomapDrawLine,
+        &sdk::pat::AutomapDrawCircle, &sdk::pat::AutomapDrawDot,
     };
     return patterns;
 }
@@ -168,6 +171,11 @@ const std::vector<const sdk::DataPattern*>& keyGlobals() {
         &sdk::data::g_safeSpot, &sdk::data::g_filePath, &sdk::data::g_hudText,
         &sdk::data::g_hudTextExpireTick, &sdk::data::g_hudTextPriority,
         &sdk::data::g_hudTextDirty, &sdk::data::g_elevators,
+        &sdk::data::g_automapActive, &sdk::data::g_remasterMode, &sdk::data::g_pdaActive,
+        &sdk::data::g_mapScreenCx, &sdk::data::g_mapScreenCy, &sdk::data::g_mapScaleX,
+        &sdk::data::g_mapScaleY, &sdk::data::g_mapX0, &sdk::data::g_mapZ0,
+        &sdk::data::g_mapAllLayers, &sdk::data::g_mapLayer, &sdk::data::g_mapZoom,
+        &sdk::data::g_automapPalette,
     };
     return patterns;
 }
@@ -625,6 +633,43 @@ TEST("classic .WAX cells decode when the enhanced archive lacks the sprite") {
     std::error_code ignored;
     std::filesystem::remove(game.dir / "dark.gob", ignored);
     CHECK(df::sdk::loadSpritePreviewFrames(game.dir, "TEST.WAX", 0, 0).empty());
+}
+
+TEST("automap projection matches Jedi Engine screen mapping") {
+    df::game::AutomapSnapshot hd;
+    hd.active = true;
+    hd.remaster = true;
+    hd.centerX = 10 * 65536;
+    hd.centerZ = 20 * 65536;
+    hd.zoom = 2 * 65536; // 2x zoom
+    hd.screenCx = 960;
+    hd.screenCy = 540;
+    hd.scaleX = 1920.0f / 320.0f; // 6.0
+    hd.scaleY = 1080.0f / 200.0f; // 5.4
+
+    // Center maps exactly to viewport center.
+    const auto c = df::game::projectAutomapPoint(hd, hd.centerX, hd.centerZ, 1920.0f, 1080.0f);
+    CHECK(std::abs(c.x - 960.0f) < 0.01f);
+    CHECK(std::abs(c.y - 540.0f) < 0.01f);
+
+    // East (+X) maps right (+X screen), North (+Z) maps UP (-Y screen).
+    const auto ne = df::game::projectAutomapPoint(hd, 20 * 65536, 30 * 65536, 1920.0f, 1080.0f);
+    CHECK(std::abs(ne.x - (960.0f + 10.0f * 6.0f * 2.0f)) < 0.5f);
+    CHECK(std::abs(ne.y - (540.0f - 10.0f * 5.4f * 2.0f)) < 0.5f);
+
+    // Classic 320x200 mode scales smoothly to full viewport.
+    df::game::AutomapSnapshot classic = hd;
+    classic.remaster = false;
+    classic.screenCx = 160;
+    classic.screenCy = 100;
+    classic.scaleX = 1.0f;
+    classic.scaleY = 1.0f;
+    const auto cc = df::game::projectAutomapPoint(classic, classic.centerX, classic.centerZ, 1920.0f, 1080.0f);
+    CHECK(std::abs(cc.x - 960.0f) < 0.01f);
+    CHECK(std::abs(cc.y - 540.0f) < 0.01f);
+    const auto cne = df::game::projectAutomapPoint(classic, 20 * 65536, 30 * 65536, 1920.0f, 1080.0f);
+    CHECK(std::abs(cne.x - (960.0f + 10.0f * 6.0f * 2.0f)) < 0.5f);
+    CHECK(std::abs(cne.y - (540.0f - 10.0f * 5.4f * 2.0f)) < 0.5f);
 }
 
 DFTEST_MAIN

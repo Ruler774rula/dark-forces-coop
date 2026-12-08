@@ -37,6 +37,47 @@ struct EnemyTarget {
 struct EnemyTargetAssignment { std::uint32_t enemyNetId{}; EnemyTarget target; };
 struct RespawnLocation { net::Vec3 pos; std::int32_t sectorId{-1}; };
 struct HookStatus { std::string name; bool resolved{}; std::string detail; };
+struct AutomapMarker {
+    std::uint8_t playerId{};
+    net::Identity identity;
+    net::Vec3 pos;
+    net::Angle yaw{};
+    std::int32_t layer{};
+    bool alive{true};
+};
+struct AutomapSnapshot {
+    bool active{};
+    bool remaster{true};
+    bool allLayers{};
+    std::int32_t layer{};
+    net::Fixed centerX{};
+    net::Fixed centerZ{};
+    net::Fixed zoom{};
+    std::int32_t screenCx{};
+    std::int32_t screenCy{};
+    float scaleX{1.0f};
+    float scaleY{1.0f};
+    std::vector<AutomapMarker> teammates;
+};
+struct AutomapScreenPoint { float x{}; float y{}; };
+
+// Exact Jedi Engine automap world->screen projection (matches Automap_DrawPlayer 0xA6030).
+inline AutomapScreenPoint projectAutomapPoint(const AutomapSnapshot& map, net::Fixed worldX, net::Fixed worldZ,
+                                              float viewportW, float viewportH) {
+    const auto sxFixed = static_cast<std::int64_t>(static_cast<std::int32_t>(map.scaleX * 65536.0f));
+    const auto syFixed = static_cast<std::int64_t>(static_cast<std::int32_t>(map.scaleY * 65536.0f));
+    const std::int64_t scaleX = (sxFixed * static_cast<std::int64_t>(map.zoom)) >> 16;
+    const std::int64_t scaleY = -((syFixed * static_cast<std::int64_t>(map.zoom)) >> 16);
+    float sx = static_cast<float>(map.screenCx) +
+               static_cast<float>(static_cast<std::int64_t>(worldX - map.centerX) * scaleX) / 4294967296.0f;
+    float sy = static_cast<float>(map.screenCy) +
+               static_cast<float>(static_cast<std::int64_t>(worldZ - map.centerZ) * scaleY) / 4294967296.0f;
+    if (!map.remaster) {
+        sx *= viewportW / 320.0f;
+        sy *= viewportH / 200.0f;
+    }
+    return {sx, sy};
+}
 
 using EngineEvent = std::variant<InfEvent, net::ItemKeyGoalEvent, net::EnemyDamageEvent, ProjectileDesc,
                                  net::ExplosionEvent, net::PlayerCombatEvent>;
@@ -83,6 +124,8 @@ public:
     // Mounts a custom mission archive (empty id restores the campaign). Only works from
     // the main menu; returns true once localPlayer().mapId matches.
     virtual bool selectMap(const std::string& /*id*/, const std::filesystem::path& /*gob*/) { return false; }
+    virtual AutomapSnapshot automapState() const { return {}; }
+    virtual void setAutomapForTest(bool /*open*/, std::int32_t /*zoom*/ = 0) {}
 };
 
 using GameTick = void (*)(void* context);

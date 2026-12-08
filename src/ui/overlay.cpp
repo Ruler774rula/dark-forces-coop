@@ -24,11 +24,13 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numbers>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -709,6 +711,11 @@ private:
                 session_.returnToLobby();
             } else if (verb == "openmain") {
                 const_cast<game::IEngineBridge&>(engine_).openMainMenu();
+            } else if (verb == "automap") {
+                int open = 1;
+                std::int32_t zoom = 0;
+                ss >> open >> zoom;
+                const_cast<game::IEngineBridge&>(engine_).setAutomapForTest(open != 0, zoom);
             } else if (verb == "settings") {
                 int open = 1;
                 ss >> open;

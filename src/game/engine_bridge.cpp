@@ -120,6 +120,11 @@ struct Functions {
     menu::fn::MenuPanelAddItem_t menuAddItem{};
     menu::fn::MenuPanelRebuild_t menuRebuild{};
     menu::fn::MenuCloseAll_t menuCloseAll{};
+    // optional native TAB/PDA automap draw functions
+    fn::AutomapDrawPlayer_t automapDrawPlayer{};
+    fn::AutomapDrawLine_t automapDrawLine{};
+    fn::AutomapDrawCircle_t automapDrawCircle{};
+    fn::AutomapDrawDot_t automapDrawDot{};
 };
 
 struct Globals {
@@ -147,6 +152,10 @@ struct Globals {
     void **menuCurrent{}, **menuNext{};
     std::uint8_t *inTitle{}, *skipBriefing{}, *cutscenes{}, *pistol{}, *abortToMenu{};
     std::int32_t* menuStartLevel{};
+    // optional TAB automap globals
+    std::uint8_t *automapActive{}, *pdaActive{}, *automapPalette{};
+    std::int32_t *remasterMode{}, *mapScreenCx{}, *mapScreenCy{}, *mapX0{}, *mapZ0{}, *mapAllLayers{}, *mapLayer{}, *mapZoom{};
+    float *mapScaleX{}, *mapScaleY{};
 };
 
 struct Enemy {
@@ -161,6 +170,8 @@ struct Remote {
     std::uint8_t playerId{}, sprite{};
     std::uint16_t health{};
     std::uint32_t painUntil{}, diedAt{};
+    net::Identity identity;
+    bool alive{true};
 };
 struct Generator {
     SecObject* obj{};
@@ -366,6 +377,7 @@ public:
 #undef DF_DATA
         if (exactBuild_) g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
         resolveMenu(scanner); // optional: never affects `complete`
+        resolveAutomap(scanner); // optional: never affects `complete`
         status_.push_back({"Engine globals", failedGlobals == 0,
             std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
 
@@ -408,6 +420,9 @@ public:
         hook("Hook: enemy ranged attack", f_.actorAttack, &hookActorAttack);
         hook("Hook: enemy melee attack", f_.actorAttack2, &hookActorAttack2);
         hook("Hook: enemy sight", f_.actorIsPlayerVisible, &hookActorIsPlayerVisible);
+        if (automapReady_ && f_.automapDrawPlayer) {
+            hook("Hook: automap player", f_.automapDrawPlayer, &hookAutomapDrawPlayer);
+        }
         ok &= MH_ApplyQueued() == MH_OK;
         if (!ok) {
             Logger::instance().write(LogLevel::error, "MinHook failed; removing engine hooks");
@@ -605,6 +620,17 @@ public:
         *g_.hudDirty = 1;
     }
 
+    AutomapSnapshot automapState() const override {
+        std::scoped_lock lock(automapMutex_);
+        return publishedAutomap_;
+    }
+
+    void setAutomapForTest(bool open, std::int32_t zoom = 0) override {
+        if (!automapReady_ || !exactBuild_) return;
+        pendingAutomapZoom_.store(zoom, std::memory_order_release);
+        pendingAutomapOpen_.store(open ? 1 : 0, std::memory_order_release);
+    }
+
     // ---- remote players ----------------------------------------------------
     EntityHandle spawnRemote(const RemotePlayerVisual& visual) override {
         if (!canCallEngine()) return 0;
@@ -630,7 +656,8 @@ public:
             f_.sectorAddObject(sector, obj);
         }
         const EntityHandle handle = ++nextHandle_;
-        remotes_[handle] = {obj, state.playerId, static_cast<std::uint8_t>(sprite), state.health, 0, 0};
+        remotes_[handle] = {obj, state.playerId, static_cast<std::uint8_t>(sprite), state.health, 0, 0,
+                            visual.identity, (state.flags & net::Alive) != 0};
         return handle;
     }
 
@@ -644,6 +671,8 @@ public:
         const bool alive = (state.flags & net::Alive) != 0;
         if (alive && state.health < remote.health) remote.painUntil = now + 48;
         remote.health = state.health;
+        remote.identity = visual.identity;
+        remote.alive = alive;
         if (alive) remote.diedAt = 0;
         else if (!remote.diedAt) remote.diedAt = now;
 
@@ -1123,6 +1152,135 @@ private:
         status_.push_back({"Menu mission launch", menuLaunchReady_, menuLaunchReady_ ? "Resolved" : "Disabled"});
     }
 
+    void resolveAutomap(const PatternScanner& scanner) {
+        auto optCode = [&](auto& out, const sdk::Pattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            auto address = reinterpret_cast<std::uintptr_t>(match);
+            if (exactBuild_ && address != base_ + p.rva) address = 0;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            return address != 0;
+        };
+        auto optData = [&](auto& out, const sdk::DataPattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            std::uintptr_t address = match ? sdk::resolveData(match, p) : 0;
+            if (exactBuild_ && address != base_ + p.rva) address = base_ + p.rva;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            return address != 0;
+        };
+        bool ok = true;
+        ok &= optCode(f_.automapDrawPlayer, sdk::pat::AutomapDrawPlayer);
+        ok &= optCode(f_.automapDrawLine, sdk::pat::AutomapDrawLine);
+        ok &= optCode(f_.automapDrawCircle, sdk::pat::AutomapDrawCircle);
+        ok &= optCode(f_.automapDrawDot, sdk::pat::AutomapDrawDot);
+        ok &= optData(g_.automapActive, sdk::data::g_automapActive);
+        ok &= optData(g_.remasterMode, sdk::data::g_remasterMode);
+        ok &= optData(g_.pdaActive, sdk::data::g_pdaActive);
+        ok &= optData(g_.automapPalette, sdk::data::g_automapPalette);
+        ok &= optData(g_.mapScreenCx, sdk::data::g_mapScreenCx);
+        ok &= optData(g_.mapScreenCy, sdk::data::g_mapScreenCy);
+        ok &= optData(g_.mapScaleX, sdk::data::g_mapScaleX);
+        ok &= optData(g_.mapScaleY, sdk::data::g_mapScaleY);
+        ok &= optData(g_.mapX0, sdk::data::g_mapX0);
+        ok &= optData(g_.mapZ0, sdk::data::g_mapZ0);
+        ok &= optData(g_.mapAllLayers, sdk::data::g_mapAllLayers);
+        ok &= optData(g_.mapLayer, sdk::data::g_mapLayer);
+        ok &= optData(g_.mapZoom, sdk::data::g_mapZoom);
+        automapReady_ = ok;
+        status_.push_back({"TAB automap markers", automapReady_, automapReady_ ? "Resolved (native)" : "Disabled"});
+    }
+
+    void publishAutomap(bool clear = false) {
+        AutomapSnapshot snap;
+        if (!clear && automapReady_ && levelReady()) {
+            snap.active = (*g_.automapActive != 0 && *g_.pdaActive == 0);
+            snap.remaster = (*g_.remasterMode == 1);
+            snap.allLayers = (*g_.mapAllLayers != 0);
+            snap.layer = *g_.mapLayer;
+            snap.centerX = *g_.mapX0;
+            snap.centerZ = *g_.mapZ0;
+            snap.zoom = *g_.mapZoom;
+            snap.screenCx = *g_.mapScreenCx;
+            snap.screenCy = *g_.mapScreenCy;
+            snap.scaleX = *g_.mapScaleX;
+            snap.scaleY = *g_.mapScaleY;
+            snap.teammates.reserve(remotes_.size());
+            for (const auto& [handle, remote] : remotes_) {
+                (void)handle;
+                if (!remote.obj) continue;
+                AutomapMarker m;
+                m.playerId = remote.playerId;
+                m.identity = remote.identity;
+                m.pos = toNet(remote.obj->pos);
+                m.yaw = angle(remote.obj->yaw);
+                m.layer = remote.obj->sector ? remote.obj->sector->layer : snap.layer;
+                m.alive = remote.alive;
+                snap.teammates.push_back(std::move(m));
+            }
+        }
+        std::scoped_lock lock(automapMutex_);
+        publishedAutomap_ = std::move(snap);
+    }
+
+    // Native Automap_DrawPlayer hook: renders every living teammate using the engine's own
+    // AutomapDrawLine / AutomapDrawCircle / AutomapDrawDot primitives with their RGB color.
+    static void hookAutomapDrawPlayer() {
+        auto& b = *g_bridge;
+        b.f_.automapDrawPlayer();
+        if (!b.automapReady_ || b.loading_ || !b.g_.automapPalette) return;
+
+        std::vector<AutomapMarker> mates;
+        {
+            std::scoped_lock lock(b.automapMutex_);
+            mates = b.publishedAutomap_.teammates;
+        }
+        if (mates.empty()) return;
+
+        const std::int32_t mapLayer = *b.g_.mapLayer;
+        const bool allLayers = *b.g_.mapAllLayers != 0;
+        const std::int32_t mapX0 = *b.g_.mapX0;
+        const std::int32_t mapZ0 = *b.g_.mapZ0;
+        const std::int32_t mapZoom = *b.g_.mapZoom;
+        const std::int32_t cx = *b.g_.mapScreenCx;
+        const std::int32_t cy = *b.g_.mapScreenCy;
+        const std::int64_t scaleX = (static_cast<std::int64_t>(static_cast<std::int32_t>(*b.g_.mapScaleX * 65536.0f)) *
+                                     static_cast<std::int64_t>(mapZoom)) >> 16;
+        const std::int64_t scaleY = -((static_cast<std::int64_t>(static_cast<std::int32_t>(*b.g_.mapScaleY * 65536.0f)) *
+                                       static_cast<std::int64_t>(mapZoom)) >> 16);
+        const std::int64_t projRadius = (scaleX * static_cast<std::int64_t>(kPlayerRadius)) >> 16;
+
+        // Save original palette entries 6 (center dot), 7 (circle), 8 (facing line).
+        std::uint8_t* pal = b.g_.automapPalette + 6 * 3;
+        std::array<std::uint8_t, 9> savedPal{};
+        std::memcpy(savedPal.data(), pal, savedPal.size());
+
+        for (const auto& m : mates) {
+            if (!m.alive) continue;
+            if (!allLayers && m.layer != mapLayer) continue;
+
+            // Color indices 6, 7, 8 are read immediately into KEX's vertex buffer.
+            for (int entry = 0; entry < 3; ++entry) {
+                pal[entry * 3 + 0] = m.identity.color[0];
+                pal[entry * 3 + 1] = m.identity.color[1];
+                pal[entry * 3 + 2] = m.identity.color[2];
+            }
+
+            const double rad = static_cast<double>(m.yaw) * 2.0 * std::numbers::pi / 16384.0;
+            const auto fwdX = static_cast<std::int32_t>(std::sin(rad) * 4.0 * 65536.0);
+            const auto fwdZ = static_cast<std::int32_t>(std::cos(rad) * 4.0 * 65536.0);
+
+            const auto x1 = static_cast<std::int32_t>((static_cast<std::int64_t>(m.pos.x - mapX0) * scaleX) >> 32) + cx;
+            const auto y1 = static_cast<std::int32_t>((static_cast<std::int64_t>(m.pos.z - mapZ0) * scaleY) >> 32) + cy;
+            const auto x2 = static_cast<std::int32_t>((static_cast<std::int64_t>(m.pos.x + fwdX - mapX0) * scaleX) >> 32) + cx;
+            const auto y2 = static_cast<std::int32_t>((static_cast<std::int64_t>(m.pos.z + fwdZ - mapZ0) * scaleY) >> 32) + cy;
+
+            b.f_.automapDrawLine(x1, y1, x2, y2, 8);
+            if (projRadius > 0x17fff) b.f_.automapDrawCircle(m.pos.x, m.pos.z, kPlayerRadius, 7);
+            b.f_.automapDrawDot(m.pos.x, m.pos.z, 6);
+        }
+
+        std::memcpy(pal, savedPal.data(), savedPal.size());
+    }
+
     // KEX menu functions belong to the main thread.
     void closeMenus() {
         if (menuLaunchReady_ && mainThread_ == GetCurrentThreadId() && (*g_.menuCurrent || *g_.menuNext)) {
@@ -1460,6 +1618,7 @@ private:
         pendingWeapon_ = -1;
         startSector_ = -1;
         missionCompleteNotified_ = false;
+        publishAutomap(true);
     }
 
     // Game thread, right after a level finished loading.
@@ -1539,6 +1698,7 @@ private:
     void mainTick() {
         if (tickBusy_.exchange(true)) return;
         if (onTick_) onTick_(context_);
+        if (automapReady_) publishAutomap();
         tickBusy_ = false;
     }
 
@@ -1569,9 +1729,19 @@ private:
                 missionCompleteNotified_ = true;
                 if (inSession()) showHudMessage("MISSION COMPLETE! Host: press F9 -> Next Mission");
             }
+            if (const int req = pendingAutomapOpen_.exchange(-1, std::memory_order_acq_rel);
+                req >= 0 && automapReady_ && exactBuild_) {
+                const bool wantOpen = (req != 0);
+                if ((*g_.automapActive != 0) != wantOpen) {
+                    reinterpret_cast<void (*)()>(base_ + 0xA4160u)();
+                }
+                const auto z = pendingAutomapZoom_.exchange(0, std::memory_order_acq_rel);
+                if (z > 0) *g_.mapZoom = std::clamp(z, 0x666, 0x200000);
+            }
             if (events_.size() > 1024) events_.clear(); // nobody is draining
         }
         if (onTick_) onTick_(context_);
+        publishAutomap();
         gameThread_ = 0;
         tickBusy_ = false;
         // The mission-fail branch is inline in PlayerTask; hide the keys that reach it.
@@ -1863,9 +2033,13 @@ private:
     std::vector<HookStatus> status_;
 
     std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{};
+    std::atomic<int> pendingAutomapOpen_{-1};
+    std::atomic<std::int32_t> pendingAutomapZoom_{0};
     std::atomic<DWORD> gameThread_{}; // set only while gameTick runs
     std::atomic<DWORD> mainThread_{}; // KEX main thread, from its tick
-    bool menuButtonReady_{}, menuLaunchReady_{};
+    bool menuButtonReady_{}, menuLaunchReady_{}, automapReady_{};
+    mutable std::mutex automapMutex_;
+    AutomapSnapshot publishedAutomap_;
     std::mutex callbackMutex_;
     std::function<void()> openMultiplayer_;
     bool skipsArmed_{}, startingKit_{};

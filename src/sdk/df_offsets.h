@@ -117,6 +117,10 @@ using ProjectileHandleHit_t = std::uint64_t (*)(ProjectileLogic* proj, std::int3
 using ProjectileTask_t = void (*)();  // fiber body
 using EffectSpawn_t = void (*)(std::int32_t effectType, RSector* sector, std::int32_t x, std::int32_t y, std::int32_t z, SecObject* exclude);  // hit effect / explosion
 using HudMessage_t = void (*)(std::int32_t msgId);
+using AutomapDrawPlayer_t = void (*)();
+using AutomapDrawLine_t = void (*)(std::int32_t x1, std::int32_t y1, std::int32_t x2, std::int32_t y2, std::uint8_t colorIndex);
+using AutomapDrawCircle_t = void (*)(std::int32_t worldX, std::int32_t worldZ, std::int32_t worldRadius, std::uint8_t colorIndex);
+using AutomapDrawDot_t = void (*)(std::int32_t worldX, std::int32_t worldZ, std::uint8_t colorIndex);
 using SoundPlay_t = std::uint32_t (*)(std::uint32_t soundId);
 using SoundPlayAt_t = void* (*)(std::int32_t soundId, std::int32_t x, std::int32_t y, std::int32_t z);
 using SoundLoad_t = std::uint32_t (*)(const char* name, std::uint16_t priority);
@@ -281,6 +285,14 @@ inline constexpr Pattern EffectSpawn{"EffectSpawn",
     "83 F9 FF 0F 84 ?? ?? ?? ?? 48 89 6C 24 10", 0x07D890};
 inline constexpr Pattern HudMessage{"HudMessage",
     "89 4C 24 08 53 48 83 EC 50 48 8B 1D ?? ?? ?? ??", 0x0919E0};
+inline constexpr Pattern AutomapDrawPlayer{"AutomapDrawPlayer",
+    "48 89 6C 24 18 56 48 83 EC 30 48 8B 0D ?? ?? ?? ?? 48 8B 51 78 8B 71 18", 0x0A6030};
+inline constexpr Pattern AutomapDrawLine{"AutomapDrawLine",
+    "40 55 48 8D 6C 24 B1 48 81 EC 00 01 00 00 80 3D ?? ?? ?? ?? 00 74 33", 0x0A5A60};
+inline constexpr Pattern AutomapDrawCircle{"AutomapDrawCircle",
+    "40 53 48 83 EC 40 2B 0D ?? ?? ?? ?? 4C 63 1D ?? ?? ?? ?? F3 0F 10 05", 0x0A5540};
+inline constexpr Pattern AutomapDrawDot{"AutomapDrawDot",
+    "40 53 48 83 EC 60 2B 0D ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? F3 0F 59 05", 0x0A5E50};
 inline constexpr Pattern SoundPlay{"SoundPlay",
     "48 89 5C 24 10 48 89 6C 24 20 56 57 41 56 48 83 EC 30 48 63 F9", 0x0DC5E0};
 inline constexpr Pattern SoundPlayAt{"SoundPlayAt",
@@ -589,6 +601,59 @@ inline constexpr DataPattern g_actorTaskId{"g_actorTaskId",
 inline constexpr DataPattern g_projectileTaskId{"g_projectileTaskId",
     "89 1D ?? ?? ?? ?? 4C 8B 04 F9 41 C7 40 60 1B 02 00 00",
     0x708944, 2, 6, 0x09F387};
+// TAB automap globals (Automap_Render 0xA1620, Automap_Draw 0xA68D0, Automap_Control 0xA7170)
+// std::uint8_t - non-zero when TAB overlay automap is open
+inline constexpr DataPattern g_automapActive{"g_automapActive",
+    "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 01 C6 05 ?? ?? ?? ?? 00",
+    0x55F09A, 2, 7, 0x0A1773};
+// std::int32_t - 1 = Remaster HD, 0 = Classic 320x200
+inline constexpr DataPattern g_remasterMode{"g_remasterMode",
+    "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 01 C6 05 ?? ?? ?? ?? 00",
+    0x56837C, 15, 20, 0x0A1773};
+// std::uint8_t - non-zero when PDA view is rendering its own map
+inline constexpr DataPattern g_pdaActive{"g_pdaActive",
+    "80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 01 C6 05 ?? ?? ?? ?? 00",
+    0x7002EB, 22, 27, 0x0A1773};
+// std::int32_t - automap viewport center X in pixels (width/2 in HD, 159 in Classic)
+inline constexpr DataPattern g_mapScreenCx{"g_mapScreenCx",
+    "C7 05 ?? ?? ?? ?? 9F 00 00 00 C7 05 ?? ?? ?? ?? 63 00 00 00 C7 05 ?? ?? ?? ?? 00 00 80 3F C7 05 ?? ?? ?? ?? 00 00 80 3F 0F 85",
+    0x7014FC, 2, 10, 0x0A179C};
+// std::int32_t - automap viewport center Y in pixels (height/2 in HD, 99 in Classic)
+inline constexpr DataPattern g_mapScreenCy{"g_mapScreenCy",
+    "C7 05 ?? ?? ?? ?? 9F 00 00 00 C7 05 ?? ?? ?? ?? 63 00 00 00 C7 05 ?? ?? ?? ?? 00 00 80 3F C7 05 ?? ?? ?? ?? 00 00 80 3F 0F 85",
+    0x7015B8, 12, 20, 0x0A179C};
+// float - automap horizontal scale (width/320.0f in HD, 1.0f in Classic)
+inline constexpr DataPattern g_mapScaleX{"g_mapScaleX",
+    "C7 05 ?? ?? ?? ?? 9F 00 00 00 C7 05 ?? ?? ?? ?? 63 00 00 00 C7 05 ?? ?? ?? ?? 00 00 80 3F C7 05 ?? ?? ?? ?? 00 00 80 3F 0F 85",
+    0x7015BC, 22, 30, 0x0A179C};
+// float - automap vertical scale (height/200.0f in HD, 1.0f in Classic)
+inline constexpr DataPattern g_mapScaleY{"g_mapScaleY",
+    "C7 05 ?? ?? ?? ?? 9F 00 00 00 C7 05 ?? ?? ?? ?? 63 00 00 00 C7 05 ?? ?? ?? ?? 00 00 80 3F C7 05 ?? ?? ?? ?? 00 00 80 3F 0F 85",
+    0x701738, 32, 40, 0x0A179C};
+// fixed16_16 - automap center world X
+inline constexpr DataPattern g_mapX0{"g_mapX0",
+    "80 3D ?? ?? ?? ?? 00 74 0F 44 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? EB 0D 44 8B 05",
+    0x70126C, 12, 16, 0x0A1939};
+// fixed16_16 - automap center world Z
+inline constexpr DataPattern g_mapZ0{"g_mapZ0",
+    "80 3D ?? ?? ?? ?? 00 74 0F 44 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? EB 0D 44 8B 05",
+    0x701378, 18, 22, 0x0A1939};
+// std::int32_t - non-zero when showing all floor layers at once
+inline constexpr DataPattern g_mapAllLayers{"g_mapAllLayers",
+    "83 3D ?? ?? ?? ?? 00 75 0E 8B 05 ?? ?? ?? ?? 39 83 BC 00 00 00 75 0E",
+    0x701268, 2, 7, 0x0A6989};
+// std::int32_t - currently displayed floor layer
+inline constexpr DataPattern g_mapLayer{"g_mapLayer",
+    "83 3D ?? ?? ?? ?? 00 75 0E 8B 05 ?? ?? ?? ?? 39 83 BC 00 00 00 75 0E",
+    0x700EA8, 11, 15, 0x0A6989};
+// fixed16_16 - automap zoom scale
+inline constexpr DataPattern g_mapZoom{"g_mapZoom",
+    "B8 00 00 20 00 3B D0 0F 4F D0 89 15 ?? ?? ?? ?? 48 83 C4 28 E9",
+    0x489CA4, 12, 16, 0x0A7338};
+// std::uint8_t[256*3] - RGB palette read by AutomapDrawLine/Circle/Dot
+inline constexpr DataPattern g_automapPalette{"g_automapPalette",
+    "4C 8D 05 ?? ?? ?? ?? F3 0F 59 25 ?? ?? ?? ?? 0F 28 D6 C6 45",
+    0x708D90, 3, 7, 0x0A5BF5};
 } // namespace data
 
 } // namespace df::sdk
