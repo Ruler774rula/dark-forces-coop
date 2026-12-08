@@ -37,6 +37,13 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Present = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Resize = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using SdlPollEvent = int (*)(void*);
+using SdlSetRelativeMouseMode = int (*)(int);
+using SdlSetWindowGrab = void (*)(void*, int);
+using SdlShowCursor = int (*)(int);
+using SdlWarpMouseInWindow = void (*)(void*, int, int);
+using SdlGetRelativeMouseState = std::uint32_t (*)(int*, int*);
+using SdlGetMouseState = std::uint32_t (*)(int*, int*);
 constexpr std::size_t kPresentIndex = 8, kResizeIndex = 13;
 constexpr ImVec4 kAmber{1.0f, 0.73f, 0.30f, 1.0f};
 constexpr ImVec4 kCyan{0.29f, 0.83f, 0.89f, 1.0f};
@@ -144,6 +151,7 @@ public:
             return false;
         }
         Logger::instance().write(LogLevel::info, "D3D11 Present and ResizeBuffers hooks installed");
+        installSdlInputHooks();
         companionThread_ = std::thread([this] { runCompanionFallback(); });
         return true;
     }
@@ -151,6 +159,7 @@ public:
     void shutdown() {
         rendering_.store(false, std::memory_order_release);
         if (companionThread_.joinable()) companionThread_.join();
+        uninstallSdlInputHooks();
         if (installed_) {
             MH_QueueDisableHook(targets_.present);
             MH_QueueDisableHook(targets_.resize);
@@ -164,6 +173,142 @@ public:
 
 private:
     static inline thread_local bool inCompanionPresent_{};
+
+    void installSdlInputHooks() {
+        HMODULE sdl = GetModuleHandleW(L"SDL2.dll");
+        if (!sdl) return;
+        auto hookSdl = [&](const char* name, void* detour, auto& original) {
+            void* target = reinterpret_cast<void*>(GetProcAddress(sdl, name));
+            if (!target) return;
+            void* orig{};
+            if (MH_CreateHook(target, detour, &orig) == MH_OK && MH_QueueEnableHook(target) == MH_OK) {
+                original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(orig);
+                sdlHooked_.push_back(target);
+            }
+        };
+        hookSdl("SDL_PollEvent", reinterpret_cast<void*>(&onSdlPollEvent), realSdlPollEvent_);
+        hookSdl("SDL_SetRelativeMouseMode", reinterpret_cast<void*>(&onSdlSetRelativeMouseMode), realSdlSetRelative_);
+        hookSdl("SDL_SetWindowGrab", reinterpret_cast<void*>(&onSdlSetWindowGrab), realSdlSetGrab_);
+        hookSdl("SDL_ShowCursor", reinterpret_cast<void*>(&onSdlShowCursor), realSdlShowCursor_);
+        hookSdl("SDL_WarpMouseInWindow", reinterpret_cast<void*>(&onSdlWarpMouseInWindow), realSdlWarpMouse_);
+        hookSdl("SDL_GetRelativeMouseState", reinterpret_cast<void*>(&onSdlGetRelativeMouseState), realSdlGetRelMouse_);
+        hookSdl("SDL_GetMouseState", reinterpret_cast<void*>(&onSdlGetMouseState), realSdlGetMouse_);
+        if (!sdlHooked_.empty()) {
+            MH_ApplyQueued();
+            Logger::instance().write(LogLevel::info,
+                "SDL2 input isolation hooks installed (" + std::to_string(sdlHooked_.size()) + ")");
+        }
+    }
+
+    void uninstallSdlInputHooks() {
+        for (void* target : sdlHooked_) MH_QueueDisableHook(target);
+        if (!sdlHooked_.empty()) MH_ApplyQueued();
+        sdlHooked_.clear();
+    }
+
+    // Runs strictly on the SDL main thread inside SDL_PollEvent so mouse grab,
+    // relative mode, and cursor visibility switch cleanly without thread races.
+    void syncSdlInputMode() {
+        const bool show = visible_.load(std::memory_order_acquire);
+        if (show == sdlLastVisible_) return;
+        sdlLastVisible_ = show;
+        if (show) {
+            if (realSdlSetRelative_) realSdlSetRelative_(0);
+            if (realSdlSetGrab_ && sdlGrabWindow_) realSdlSetGrab_(sdlGrabWindow_, 0);
+            if (realSdlShowCursor_) realSdlShowCursor_(1);
+            ClipCursor(nullptr);
+            for (int i = 0; i < 8 && ShowCursor(TRUE) < 0; ++i) {}
+        } else {
+            if (realSdlSetRelative_) realSdlSetRelative_(sdlWantRelative_.load(std::memory_order_acquire));
+            if (realSdlSetGrab_ && sdlGrabWindow_) realSdlSetGrab_(sdlGrabWindow_, sdlWantGrab_.load(std::memory_order_acquire));
+            if (realSdlShowCursor_) realSdlShowCursor_(sdlWantCursor_.load(std::memory_order_acquire));
+        }
+    }
+
+    static bool isSdlInputEvent(std::uint32_t type) {
+        return (type >= 0x300u && type <= 0x304u) || // keyboard / text input
+               (type >= 0x400u && type <= 0x403u) || // mouse motion / buttons / wheel
+               (type >= 0x600u && type <= 0x655u);   // joystick / gamepad
+    }
+
+    static int onSdlPollEvent(void* event) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self && self->rendering_.load(std::memory_order_acquire)) {
+            self->syncSdlInputMode();
+        }
+        while (true) {
+            const int has = realSdlPollEvent_(event);
+            if (!has || !event || !self || !self->rendering_.load(std::memory_order_acquire)) return has;
+            const auto type = *reinterpret_cast<const std::uint32_t*>(event);
+            if (self->visible_.load(std::memory_order_acquire) && isSdlInputEvent(type)) {
+                continue; // Keep all gameplay input isolated while the F9 menu is open.
+            }
+            return has;
+        }
+    }
+
+    static int onSdlSetRelativeMouseMode(int enabled) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self) {
+            self->sdlWantRelative_.store(enabled, std::memory_order_release);
+            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+                return realSdlSetRelative_(0);
+            }
+        }
+        return realSdlSetRelative_(enabled);
+    }
+
+    static void onSdlSetWindowGrab(void* window, int grabbed) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self) {
+            self->sdlGrabWindow_ = window;
+            self->sdlWantGrab_.store(grabbed, std::memory_order_release);
+            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+                realSdlSetGrab_(window, 0);
+                return;
+            }
+        }
+        realSdlSetGrab_(window, grabbed);
+    }
+
+    static int onSdlShowCursor(int toggle) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self) {
+            if (toggle >= 0) self->sdlWantCursor_.store(toggle, std::memory_order_release);
+            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+                return realSdlShowCursor_(1);
+            }
+        }
+        return realSdlShowCursor_(toggle);
+    }
+
+    static void onSdlWarpMouseInWindow(void* window, int x, int y) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            return; // Never recenter cursor while user interacts with the F9 menu.
+        }
+        realSdlWarpMouse_(window, x, y);
+    }
+
+    static std::uint32_t onSdlGetRelativeMouseState(int* x, int* y) {
+        auto* self = active_.load(std::memory_order_acquire);
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            realSdlGetRelMouse_(nullptr, nullptr); // Drain delta so closing F9 does not snap camera.
+            if (x) *x = 0;
+            if (y) *y = 0;
+            return 0;
+        }
+        return realSdlGetRelMouse_(x, y);
+    }
+
+    static std::uint32_t onSdlGetMouseState(int* x, int* y) {
+        auto* self = active_.load(std::memory_order_acquire);
+        const auto buttons = realSdlGetMouse_(x, y);
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        return buttons;
+    }
 
     static HRESULT STDMETHODCALLTYPE onPresent(IDXGISwapChain* chain, UINT sync, UINT flags) {
         auto* self = active_.load(std::memory_order_acquire);
@@ -230,9 +375,14 @@ private:
                 msg == WM_INPUTLANGCHANGE || msg == WM_DEVICECHANGE || msg == WM_CAPTURECHANGED) {
                 self->messages_.push({window, msg, w, l});
             }
-            if (self->visible_.load() && ((keyboard && self->captureKeyboard_.load()) ||
-                (mouse && self->captureMouse_.load()))) {
-                return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK ? TRUE : 0;
+            if (self->visible_.load()) {
+                if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    return TRUE;
+                }
+                if (msg == WM_INPUT || keyboard || mouse) {
+                    return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK ? TRUE : 0;
+                }
             }
         }
         return previous ? CallWindowProcW(previous, window, msg, w, l) : DefWindowProcW(window, msg, w, l);
@@ -511,11 +661,11 @@ private:
 
     static LRESULT CALLBACK companionWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, w, l)) return TRUE;
-        if (msg == WM_KEYDOWN && (w == VK_F9 || w == VK_INSERT) && (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
-            if (auto* self = active_.load(std::memory_order_acquire)) {
-                self->visible_.store(!self->visible_.load());
+        if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+            if (auto* self = active_.load(std::memory_order_acquire); self && self->visible_.load()) {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return TRUE;
             }
-            return 0;
         }
         if (msg == WM_CLOSE) return 0;
         return DefWindowProcW(hwnd, msg, w, l);
@@ -543,6 +693,7 @@ private:
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = &companionWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"DarkForcesCoopOverlayWnd";
         RegisterClassExW(&wc);
 
@@ -642,7 +793,10 @@ private:
                 SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (show ? 0 : SWP_NOACTIVATE));
                 if (show) {
+                    ClipCursor(nullptr);
                     SetForegroundWindow(overlayHwnd);
+                    SetFocus(overlayHwnd);
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 } else if (IsWindow(gameHwnd)) {
                     SetForegroundWindow(gameHwnd);
                 }
@@ -679,6 +833,7 @@ private:
 
             ImGui::SetCurrentContext(imCtx);
             pollControlFile();
+            ImGui::GetIO().MouseDrawCursor = show;
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
@@ -739,6 +894,7 @@ private:
         ImGui::SetCurrentContext(imgui_);
         pollControlFile();
         const auto visible = visible_.load();
+        ImGui::GetIO().MouseDrawCursor = visible;
         for (const auto& event : messages_.drain()) {
             if (event.window == desc.OutputWindow) {
                 ImGui_ImplWin32_WndProcHandler(event.window, event.message, event.wParam, event.lParam);
@@ -1069,6 +1225,17 @@ private:
     static inline std::atomic<Impl*> active_{};
     static inline Present realPresent_{};
     static inline Resize realResize_{};
+    static inline SdlPollEvent realSdlPollEvent_{};
+    static inline SdlSetRelativeMouseMode realSdlSetRelative_{};
+    static inline SdlSetWindowGrab realSdlSetGrab_{};
+    static inline SdlShowCursor realSdlShowCursor_{};
+    static inline SdlWarpMouseInWindow realSdlWarpMouse_{};
+    static inline SdlGetRelativeMouseState realSdlGetRelMouse_{};
+    static inline SdlGetMouseState realSdlGetMouse_{};
+    std::vector<void*> sdlHooked_;
+    void* sdlGrabWindow_{};
+    std::atomic<int> sdlWantRelative_{0}, sdlWantGrab_{0}, sdlWantCursor_{1};
+    bool sdlLastVisible_{false};
     net::CoopSession& session_;
     game::CoopManager& manager_;
     const game::IEngineBridge& engine_;
