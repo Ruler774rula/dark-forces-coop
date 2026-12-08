@@ -1,123 +1,1530 @@
+// Jedi Engine bridge. Behaviour was derived from static analysis (docs/engine-map.md
+// plus the decompilation); none of it has been verified in a running game yet.
+//
+// Threads: gameplay calls (anything that allocates, moves or messages engine objects)
+// run only inside the PlayerUpdateMovement detour, i.e. on the game thread in the
+// player task. When CoopManager ticks from KexGameTick (menus, pause) those calls are
+// queued for the next game tick or dropped.
+//
+// Damage authority:
+//   enemies  - the host. Clients report their own hits and never damage puppets.
+//   players  - environment damage and self splash are local; enemy and teammate damage
+//              is decided by the host, which sees it land on the remote player proxy.
 #include "game/engine_interface.h"
 
 #include "common/logger.h"
 #include "common/pattern_scanner.h"
+#include "sdk/df_offsets.h"
 
+#include <windows.h>
 #include <MinHook.h>
 
-#if __has_include("../sdk/df_offsets.h")
-#include "../sdk/df_offsets.h"
-#define DF_HAS_OFFSET_SDK 1
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <numbers>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#define DF_RETURN_ADDRESS() reinterpret_cast<std::uintptr_t>(_ReturnAddress())
 #else
-#define DF_HAS_OFFSET_SDK 0
-#endif
-#if __has_include("../sdk/df_types.h")
-#include "../sdk/df_types.h"
+#define DF_RETURN_ADDRESS() reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))
 #endif
 
 namespace df::game {
 namespace {
-struct HookBinding {
-    std::string_view name, pattern;
-    void* detour{};
-    void** original{};
+namespace fn = sdk::fn;
+using sdk::fixed16_16;
+using sdk::RSector;
+using sdk::RWall;
+using sdk::SecObject;
+
+constexpr fixed16_16 kOne = sdk::kFixedOne;
+constexpr fixed16_16 kPlayerRadius = 0x1CCCC, kPlayerHeight = 0x5CCCC, kCrouchHeight = 0x30000;
+// "Scenery": explosions reach it, player-only INF triggers and pickups ignore it.
+constexpr std::uint32_t kProxyFlags = 0x100;
+constexpr std::uint32_t kInputFire = (1u << sdk::InputBit::kFirePrimary) | (1u << sdk::InputBit::kFireSecondary);
+constexpr std::uint32_t kInputRespawn = 0x840; // the bits PlayerTask checks while dead
+constexpr std::int32_t kProjectileTypes = 19, kEffectTypes = 18;
+constexpr std::uint32_t kExplosionPosRva = 0x55E6B8; // no AoB: exact build only
+// Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
+constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
+
+enum AnimState : std::uint8_t { AnimIdle, AnimWalk, AnimShoot, AnimPain, AnimDead, AnimCrouch };
+
+// Who caused a projectile or explosion. 0..7 is a remote player.
+constexpr int kOwnerNone = -1, kOwnerSelf = -2, kOwnerEnemy = -3;
+
+struct Functions {
+    fn::KexGameTick_t kexGameTick{};
+    fn::PlayerUpdateMovement_t playerUpdateMovement{};
+    fn::LevelLoad_t levelLoad{};
+    fn::MissionCleanup_t missionCleanup{};
+    fn::SectorSendMessage_t sectorSendMessage{};
+    fn::WallSendMessage_t wallSendMessage{};
+    fn::MissionGoalComplete_t missionGoalComplete{};
+    fn::ObjectSendMessage_t objectSendMessage{};
+    fn::ObjectFree_t objectFree{};
+    fn::ProjectileCreate_t projectileCreate{};
+    fn::EffectSpawn_t effectSpawn{};
+    fn::PlayerApplyDamage_t playerApplyDamage{};
+    fn::PlayerRespawnFromDeathMenu_t respawnFromMenu{};
+    fn::ActorAttackFunc_t actorAttack{};
+    fn::ActorAttackFunc2_t actorAttack2{};
+    fn::ActorIsPlayerVisible_t actorIsPlayerVisible{};
+    // called, not hooked
+    fn::ObjectAllocate_t objectAllocate{};
+    fn::ObjectSetWax_t objectSetWax{};
+    fn::SectorAddObject_t sectorAddObject{};
+    fn::SectorWhich3D_t sectorWhich3D{};
+    fn::SectorWhich2D_t sectorWhich2D{};
+    fn::SectorPointInside_t sectorPointInside{};
+    fn::FileResolve_t fileResolve{};
+    fn::WaxLoad_t waxLoad{};
+    fn::LevelSelect_t levelSelect{};
+    fn::ProjectileSetDirection_t projectileSetDirection{};
+    fn::PlayerResetMotion_t playerResetMotion{};
+    fn::PlayerSetSector_t playerSetSector{};
+    fn::PlayerRequestWeapon_t playerRequestWeapon{};
+    fn::WeaponSetImmediate_t weaponSetImmediate{};
+    fn::HudMessage_t hudMessage{};
+    fn::ElevatorUpdatePosition_t elevatorUpdatePosition{};
+    fn::ElevatorStartMoving_t elevatorStartMoving{};
+    fn::ActorHandleMessage_t actorHandleMessage{};
+    fn::ActorDamageFunc_t actorDamageFunc{};
+    fn::PlayerTask_t playerTask{};
 };
+
+struct Globals {
+    std::uint8_t *paused{}, *playerDead{}, *endMission{}, *goals{};
+    std::int32_t *gameMode{}, *levelIndex{}, *levelCount{}, *agentIndex{}, *sectorCount{};
+    std::uint32_t *curTick{}, *inputBits{}, *invulnUntilTick{};
+    std::int32_t *msg{}, *msgArg1{}, *msgArg2{};
+    SecObject** msgEntity{};
+    sdk::AgentRecord* agents{};
+    RSector** sectors{};
+    RSector** completeSector{};
+    SecObject** playerObject{};
+    std::int32_t *eyeX{}, *eyeY{}, *eyeZ{};
+    sdk::PlayerInfo* info{};
+    std::int32_t *health{}, *shields{}, *playerPitch{}, *playerYPos{}, *velX{}, *velY{}, *velZ{}, *curWeapon{}, *lives{};
+    std::int16_t* playerYaw{};
+    sdk::SafeSpot** safeSpot{};
+    char *filePath{}, *hudText{};
+    std::uint32_t* hudExpire{};
+    std::int32_t *hudPriority{}, *hudDirty{};
+    sdk::Allocator** elevators{};
+    sdk::Vec3Fx* explosionPos{}; // may stay null on an unknown build
+};
+
+struct Enemy {
+    SecObject* obj{}; // null once the engine frees it
+    sdk::ActorDispatch* actor{}; // null for bosses and specials
+    net::Vec3 lastPos{};
+    std::int32_t lastSector{-1};
+    bool killed{};
+};
+struct Remote {
+    SecObject* obj{};
+    std::uint8_t playerId{}, sprite{};
+    std::uint16_t health{};
+    std::uint32_t painUntil{}, diedAt{};
+};
+struct Generator {
+    SecObject* obj{};
+    std::int32_t* remaining{}; // 0 parks the generator task
+    std::int32_t saved{};
+};
+struct PendingShot {
+    sdk::ProjectileLogic* proj{};
+    std::uint8_t type{};
+    net::Vec3 pos{};
+};
+struct EffectOwner { fixed16_16 x{}, z{}; int owner{kOwnerNone}; std::uint32_t tick{}; };
+
+template<class T, class F>
+void forEachElement(sdk::Allocator* list, F&& f) {
+    if (!list) return;
+    // head/next only: the iter cursor belongs to the engine.
+    unsigned guard = 0;
+    for (auto* node = list->head; node && guard < 8192; node = node->next, ++guard) f(static_cast<T*>(node->payload()));
+}
+
+template<class F>
+void forEachLogic(SecObject* obj, F&& f) {
+    forEachElement<sdk::Logic*>(obj->logics, [&](sdk::Logic** slot) { if (*slot) f(*slot); });
+}
+
+sdk::ItemLogic* itemLogic(SecObject* obj) {
+    sdk::ItemLogic* item{};
+    forEachLogic(obj, [&](sdk::Logic* logic) {
+        if (logic->type == sdk::LogicType::Item) item = reinterpret_cast<sdk::ItemLogic*>(logic);
+    });
+    return item;
+}
+
+std::int32_t& projField(sdk::ProjectileLogic* proj, std::size_t offset) {
+    return *reinterpret_cast<std::int32_t*>(reinterpret_cast<std::byte*>(proj) + offset);
+}
+
+std::uint16_t wholeUnits(fixed16_16 value) {
+    if (value <= 0) return 0;
+    return static_cast<std::uint16_t>(std::min<std::int64_t>((std::int64_t(value) + 0xFFFF) >> 16, 0xFFFF));
+}
+
+std::uint16_t angle(int value) { return static_cast<std::uint16_t>(value & (sdk::kAngleFull - 1)); }
+sdk::Vec3Fx toFx(const net::Vec3& v) { return {v.x, v.y, v.z}; }
+net::Vec3 toNet(const sdk::Vec3Fx& v) { return {v.x, v.y, v.z}; }
+
+// Leading valid frames shared by every view, so a view-dependent lookup cannot miss.
+int waxFrames(const sdk::Wax* wax, int anim) {
+    if (!wax || anim < 0 || anim >= 32 || !wax->animOffsets[anim]) return 0;
+    const auto* base = reinterpret_cast<const std::byte*>(wax);
+    const auto* header = reinterpret_cast<const sdk::WaxAnim*>(base + wax->animOffsets[anim]);
+    int count = 32;
+    for (const auto viewOffset : header->viewOffsets) {
+        if (!viewOffset) return 0;
+        const auto* view = reinterpret_cast<const sdk::WaxView*>(base + viewOffset);
+        int n = 0;
+        while (n < count && view->frameOffsets[n]) ++n;
+        count = n;
+    }
+    return count;
+}
+
+bool linksListen(sdk::Allocator* links, std::uint32_t event) {
+    bool found = false;
+    forEachElement<sdk::InfLink>(links, [&](sdk::InfLink* link) {
+        const bool events = !event || static_cast<std::int32_t>(event) < 0 || (link->eventMask & event);
+        found |= events && link->taskId && (link->entityMask & sdk::EntityFlag::kPlayer);
+    });
+    return found;
+}
+
+class EngineBridge;
+EngineBridge* g_bridge{};
 
 class EngineBridge final : public IEngineBridge {
 public:
     EngineBridge(GameTick onTick, void* context) : onTick_(onTick), context_(context) {}
 
+    // ---- startup -----------------------------------------------------------
     bool installHooks() override {
-        // A signature can be resolved before its detour and data conversions are
-        // implemented. Hook only after the wrapper's ABI and call thread are known.
-#if DF_HAS_OFFSET_SDK
-        constexpr HookBinding bindings[] = {
-            {"Jedi main tick", sdk::pat::PlayerUpdateMovement.ida},
-            {"Local player and level lifecycle", sdk::pat::LevelLoad.ida},
-            {"Remote SecObject lifecycle", sdk::pat::ObjectAllocate.ida},
-            {"INF and elevator synchronization", sdk::pat::SectorSendMessage.ida},
-            {"Item, key, and goal events", sdk::pat::MissionGoalComplete.ida},
-            {"Enemy AI, snapshots, and damage", sdk::pat::ActorDamageFunc.ida},
-            {"Projectile and explosion events", sdk::pat::ProjectileCreate.ida},
-            {"Friendly fire and respawn", sdk::pat::PlayerApplyDamage.ida},
+        if (!installed_.empty()) return true;
+        status_.clear();
+        base_ = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base_);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base_ + dos->e_lfanew);
+        exactBuild_ = nt->FileHeader.TimeDateStamp == sdk::kPeTimestamp;
+        status_.push_back({"Game build", exactBuild_,
+            exactBuild_ ? "Matches the analysed executable" : "Different executable: struct offsets unverified"});
+
+        const PatternScanner scanner = PatternScanner::mainText();
+        bool complete = true;
+        // Everything is resolved before any hook rewrites the bytes being scanned.
+        auto code = [&](auto& out, const sdk::Pattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            auto address = reinterpret_cast<std::uintptr_t>(match);
+            const bool ok = match && (!exactBuild_ || address == base_ + p.rva);
+            if (!ok) address = 0;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            status_.push_back({p.name, ok, ok ? "Resolved" : match ? "Resolved to an unexpected RVA" : "Signature missing"});
+            complete &= ok;
         };
-#else
-        constexpr HookBinding bindings[] = {
-            {"Jedi main tick", {}},
-            {"Local player and level lifecycle", {}},
-            {"Remote SecObject lifecycle", {}},
-            {"INF and elevator synchronization", {}},
-            {"Item, key, and goal events", {}},
-            {"Enemy AI, snapshots, and damage", {}},
-            {"Projectile and explosion events", {}},
-            {"Friendly fire and respawn", {}},
-        };
-#endif
-        const auto scanner = PatternScanner::mainText();
-        for (const auto& binding : bindings) {
-            HookStatus status{std::string(binding.name), false, "Verified SDK offsets pending"};
-            if (!binding.pattern.empty()) {
-                const auto* target = scanner.findUnique(binding.pattern);
-                status.detail = target ? "Signature resolved, detour pending" : "Signature missing or ambiguous";
-                if (target && binding.detour && binding.original) {
-                    status.detail = "MinHook install failed";
-                    auto* address = const_cast<std::byte*>(target);
-                    if (MH_CreateHook(address, binding.detour, binding.original) == MH_OK) {
-                        if (MH_EnableHook(address) == MH_OK) {
-                            installed_.push_back(address);
-                            status.resolved = true;
-                            status.detail = "Installed";
-                        } else {
-                            MH_RemoveHook(address);
-                        }
-                    }
-                }
+        unsigned globals = 0, failedGlobals = 0;
+        auto data = [&](auto& out, const sdk::DataPattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            std::uintptr_t address = match ? sdk::resolveData(match, p) : 0;
+            if (exactBuild_ && address != base_ + p.rva) {
+                // Same binary, so the recorded RVA is authoritative.
+                Logger::instance().write(LogLevel::warning, std::string("Using recorded RVA for ") + p.name);
+                address = base_ + p.rva;
             }
-            status_.push_back(std::move(status));
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            ++globals;
+            if (!address) {
+                ++failedGlobals;
+                complete = false;
+                status_.push_back({p.name, false, "Global signature missing"});
+            }
+        };
+
+#define DF_FN(member, name) code(f_.member, sdk::pat::name)
+        DF_FN(kexGameTick, KexGameTick);
+        DF_FN(playerUpdateMovement, PlayerUpdateMovement);
+        DF_FN(levelLoad, LevelLoad);
+        DF_FN(missionCleanup, MissionCleanup);
+        DF_FN(sectorSendMessage, SectorSendMessage);
+        DF_FN(wallSendMessage, WallSendMessage);
+        DF_FN(missionGoalComplete, MissionGoalComplete);
+        DF_FN(objectSendMessage, ObjectSendMessage);
+        DF_FN(objectFree, ObjectFree);
+        DF_FN(projectileCreate, ProjectileCreate);
+        DF_FN(effectSpawn, EffectSpawn);
+        DF_FN(playerApplyDamage, PlayerApplyDamage);
+        DF_FN(respawnFromMenu, PlayerRespawnFromDeathMenu);
+        DF_FN(actorAttack, ActorAttackFunc);
+        DF_FN(actorAttack2, ActorAttackFunc2);
+        DF_FN(actorIsPlayerVisible, ActorIsPlayerVisible);
+        DF_FN(objectAllocate, ObjectAllocate);
+        DF_FN(objectSetWax, ObjectSetWax);
+        DF_FN(sectorAddObject, SectorAddObject);
+        DF_FN(sectorWhich3D, SectorWhich3D);
+        DF_FN(sectorWhich2D, SectorWhich2D);
+        DF_FN(sectorPointInside, SectorPointInside);
+        DF_FN(fileResolve, FileResolve);
+        DF_FN(waxLoad, WaxLoad);
+        DF_FN(levelSelect, LevelSelect);
+        DF_FN(projectileSetDirection, ProjectileSetDirection);
+        DF_FN(playerResetMotion, PlayerResetMotion);
+        DF_FN(playerSetSector, PlayerSetSector);
+        DF_FN(playerRequestWeapon, PlayerRequestWeapon);
+        DF_FN(weaponSetImmediate, WeaponSetImmediate);
+        DF_FN(hudMessage, HudMessage);
+        DF_FN(elevatorUpdatePosition, ElevatorUpdatePosition);
+        DF_FN(elevatorStartMoving, ElevatorStartMoving);
+        DF_FN(actorHandleMessage, ActorHandleMessage);
+        DF_FN(actorDamageFunc, ActorDamageFunc);
+        DF_FN(playerTask, PlayerTask);
+#undef DF_FN
+
+#define DF_DATA(member, name) data(g_.member, sdk::data::name)
+        DF_DATA(paused, g_paused);
+        DF_DATA(playerDead, g_playerDead);
+        DF_DATA(endMission, g_endMission);
+        DF_DATA(goals, g_goals);
+        DF_DATA(gameMode, g_gameMode);
+        DF_DATA(levelIndex, g_levelIndex);
+        DF_DATA(levelCount, g_levelCount);
+        DF_DATA(agentIndex, g_agentIndex);
+        DF_DATA(agents, g_agentRecords);
+        DF_DATA(sectorCount, g_sectorCount);
+        DF_DATA(sectors, g_sectors);
+        DF_DATA(completeSector, g_completeSector);
+        DF_DATA(curTick, g_curTick);
+        DF_DATA(inputBits, g_inputBits);
+        DF_DATA(invulnUntilTick, g_invulnUntilTick);
+        DF_DATA(msg, g_msg);
+        DF_DATA(msgArg1, g_msgArg1);
+        DF_DATA(msgArg2, g_msgArg2);
+        DF_DATA(msgEntity, g_msgEntity);
+        DF_DATA(playerObject, g_playerObject);
+        DF_DATA(eyeX, g_eyePosX);
+        DF_DATA(eyeY, g_eyePosY);
+        DF_DATA(eyeZ, g_eyePosZ);
+        DF_DATA(info, g_playerInfo);
+        DF_DATA(health, g_health);
+        DF_DATA(shields, g_shields);
+        DF_DATA(lives, g_lives);
+        DF_DATA(playerYaw, g_playerYaw);
+        DF_DATA(playerPitch, g_playerPitch);
+        DF_DATA(playerYPos, g_playerYPos);
+        DF_DATA(velX, g_playerVelX);
+        DF_DATA(velY, g_playerVelY);
+        DF_DATA(velZ, g_playerVelZ);
+        DF_DATA(curWeapon, g_curWeapon);
+        DF_DATA(safeSpot, g_safeSpot);
+        DF_DATA(filePath, g_filePath);
+        DF_DATA(hudText, g_hudText);
+        DF_DATA(hudExpire, g_hudTextExpireTick);
+        DF_DATA(hudPriority, g_hudTextPriority);
+        DF_DATA(hudDirty, g_hudTextDirty);
+        DF_DATA(elevators, g_elevators);
+#undef DF_DATA
+        if (exactBuild_) g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
+        status_.push_back({"Engine globals", failedGlobals == 0,
+            std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
+
+        if (!complete) {
+            // A partial hook set would desynchronise peers or crash: stay passive.
+            status_.push_back({"Co-op hooks", false, "Disabled: unresolved symbols"});
+            Logger::instance().write(LogLevel::error, "Jedi engine bindings incomplete; hooks not installed");
+            return false;
         }
-        if (installed_.empty()) Logger::instance().write(LogLevel::info, "Jedi engine bindings are stubbed");
-        return !installed_.empty();
+
+        g_bridge = this;
+        bool ok = true;
+        auto hook = [&](const char* name, auto& target, auto detour) {
+            auto* address = reinterpret_cast<void*>(target);
+            void* original{};
+            const bool created = MH_CreateHook(address, reinterpret_cast<void*>(detour), &original) == MH_OK;
+            if (created) {
+                target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(original);
+                installed_.push_back(address);
+            }
+            ok &= created && MH_QueueEnableHook(address) == MH_OK;
+            status_.push_back({name, created, created ? "Hooked" : "MinHook create failed"});
+        };
+        playerTaskStart_ = reinterpret_cast<std::uintptr_t>(f_.playerTask);
+        movementStart_ = reinterpret_cast<std::uintptr_t>(f_.playerUpdateMovement);
+        damageFuncAddress_ = reinterpret_cast<std::uintptr_t>(f_.actorDamageFunc);
+        hook("Hook: menu tick", f_.kexGameTick, &hookKexGameTick);
+        hook("Hook: game tick", f_.playerUpdateMovement, &hookPlayerUpdateMovement);
+        hook("Hook: level load", f_.levelLoad, &hookLevelLoad);
+        hook("Hook: level cleanup", f_.missionCleanup, &hookMissionCleanup);
+        hook("Hook: sector triggers", f_.sectorSendMessage, &hookSectorSendMessage);
+        hook("Hook: wall triggers", f_.wallSendMessage, &hookWallSendMessage);
+        hook("Hook: mission goals", f_.missionGoalComplete, &hookMissionGoalComplete);
+        hook("Hook: damage and pickups", f_.objectSendMessage, &hookObjectSendMessage);
+        hook("Hook: object free", f_.objectFree, &hookObjectFree);
+        hook("Hook: projectiles", f_.projectileCreate, &hookProjectileCreate);
+        hook("Hook: explosions", f_.effectSpawn, &hookEffectSpawn);
+        hook("Hook: player damage", f_.playerApplyDamage, &hookPlayerApplyDamage);
+        hook("Hook: death menu", f_.respawnFromMenu, &hookRespawnFromMenu);
+        hook("Hook: enemy ranged attack", f_.actorAttack, &hookActorAttack);
+        hook("Hook: enemy melee attack", f_.actorAttack2, &hookActorAttack2);
+        hook("Hook: enemy sight", f_.actorIsPlayerVisible, &hookActorIsPlayerVisible);
+        ok &= MH_ApplyQueued() == MH_OK;
+        if (!ok) {
+            Logger::instance().write(LogLevel::error, "MinHook failed; removing engine hooks");
+            uninstallHooks();
+            status_.push_back({"Co-op hooks", false, "MinHook failed"});
+            return false;
+        }
+        Logger::instance().write(LogLevel::info, "Jedi engine hooks installed");
+        return true;
     }
 
     void uninstallHooks() override {
-        for (auto* address : installed_) {
-            MH_DisableHook(address);
-        }
-        // A disabled detour can still be returning through its trampoline.
+        // Hooks are only disabled: a detour may still be returning through its trampoline.
+        for (auto* address : installed_) MH_DisableHook(address);
         installed_.clear();
     }
 
     std::vector<HookStatus> hookStatus() const override { return status_; }
-    LocalPlayerSnapshot localPlayer() const override { return {}; }
-    std::vector<EngineEvent> drainLocalEvents() override { return {}; }
-    bool loadLevel(std::uint8_t, std::uint8_t) override { return false; }
-    EntityHandle spawnRemote(const RemotePlayerVisual&) override { return 0; }
-    void updateRemote(EntityHandle, const RemotePlayerVisual&) override {}
-    void despawnRemote(EntityHandle) override {}
-    void setCoopRules(const std::optional<net::Rules>&) override {}
-    void setLocalAiEnabled(bool) override {}
-    void applyInf(const InfEvent&) override {}
-    std::vector<net::ElevatorState> sampleElevators() const override { return {}; }
-    void applyElevators(std::span<const net::ElevatorState>) override {}
-    void applyItem(const net::ItemKeyGoalEvent&, bool, bool) override {}
-    std::vector<EnemyState> sampleEnemies() const override { return {}; }
-    void applyEnemySnapshot(std::span<const EnemyState>) override {}
-    void redirectEnemyTargets(std::span<const EnemyTargetAssignment>) override {}
-    std::optional<net::EnemyDamageEvent> damageEnemy(const net::EnemyDamageEvent&) override { return std::nullopt; }
-    void applyEnemyDamageResult(const net::EnemyDamageEvent&) override {}
-    void spawnProjectile(const ProjectileDesc&) override {}
-    void spawnExplosion(const net::ExplosionEvent&) override {}
-    void applyPlayerCombat(const net::PlayerCombatEvent&) override {}
-    std::optional<RespawnLocation> chooseRespawn(std::uint8_t) const override { return std::nullopt; }
-    void respawnLocal(const RespawnLocation&) override {}
+
+    // ---- local state -------------------------------------------------------
+    LocalPlayerSnapshot localPlayer() const override {
+        LocalPlayerSnapshot s;
+        s.loading = loading_;
+        s.levelInstance = levelInstance_;
+        if (installed_.empty()) return s;
+        s.levelIndex = static_cast<std::uint8_t>(std::clamp(*g_.levelIndex - 1, 0, int(net::kLevelNames.size()) - 1));
+        if (const auto* agent = currentAgent()) s.difficulty = static_cast<std::uint8_t>(std::clamp<int>(agent->difficulty, 0, 2));
+        if (!levelReady() || !player()->sector) return s;
+        s.loaded = true;
+        const SecObject* obj = player();
+        auto& p = s.player;
+        p.pos = toNet(obj->pos);
+        p.vel = {*g_.velX, *g_.velY, *g_.velZ};
+        p.yaw = angle(*g_.playerYaw);
+        p.pitch = angle(*g_.playerPitch);
+        p.sectorId = sectorIndex(obj->sector);
+        p.weaponId = static_cast<std::uint8_t>(std::clamp(*g_.curWeapon, 0, 255));
+        p.health = static_cast<std::uint16_t>(std::clamp(*g_.health, 0, 0xFFFF));
+        p.shields = static_cast<std::uint16_t>(std::clamp(*g_.shields, 0, 0xFFFF));
+        const bool dead = *g_.playerDead != 0;
+        const auto input = *g_.inputBits;
+        const bool firing = !dead && (input & kInputFire);
+        p.flags = static_cast<std::uint8_t>(net::InLevel | (dead ? 0 : net::Alive) | (firing ? net::Firing : 0));
+        const bool moving = std::abs(std::int64_t(*g_.velX)) + std::abs(std::int64_t(*g_.velZ)) > kOne;
+        p.animState = dead ? AnimDead : firing ? AnimShoot : (input & (1u << sdk::InputBit::kCrouch)) ? AnimCrouch :
+            moving ? AnimWalk : AnimIdle;
+        return s;
+    }
+
+    std::vector<EngineEvent> drainLocalEvents() override { return std::exchange(events_, {}); }
+
+    bool loadLevel(std::uint8_t index, std::uint8_t difficulty) override {
+        if (installed_.empty() || loading_ || index >= net::kLevelNames.size()) return false;
+        // Difficulty filters which objects the level loads, so set it first.
+        if (auto* agent = currentAgent()) agent->difficulty = static_cast<std::int8_t>(std::min<int>(difficulty, 2));
+        const int number = index + 1;
+        char text[96];
+        // Only a running mission can be redirected; from a menu the player has to start one.
+        if (*g_.gameMode != 1 || !player() || number > *g_.levelCount) {
+            std::snprintf(text, sizeof text, "Level warp to %d deferred: no mission running (mode %d)", number, *g_.gameMode);
+            if (lastDeferredWarp_ != number) Logger::instance().write(LogLevel::info, text);
+            lastDeferredWarp_ = number;
+            return false;
+        }
+        std::snprintf(text, sizeof text, "Level warp: %d -> %d, difficulty %u", *g_.levelIndex, number, unsigned(difficulty));
+        Logger::instance().write(LogLevel::info, text);
+        lastDeferredWarp_ = 0;
+        f_.levelSelect(number);
+        *g_.endMission = 1;
+        return true;
+    }
+
+    void showHudMessage(std::string_view text) override {
+        if (installed_.empty() || loading_ || *g_.gameMode != 1) return;
+        const auto length = std::min<std::size_t>(text.size(), 0x4F);
+        std::memcpy(g_.hudText, text.data(), length);
+        g_.hudText[length] = '\0';
+        *g_.hudExpire = *g_.curTick + 0x480;
+        *g_.hudPriority = 0;
+        *g_.hudDirty = 1;
+    }
+
+    // ---- remote players ----------------------------------------------------
+    EntityHandle spawnRemote(const RemotePlayerVisual& visual) override {
+        if (!canCallEngine()) return 0;
+        const auto sprite = pickWax(visual.identity.sprite);
+        if (sprite < 0) return 0;
+        const auto& state = visual.player;
+        RSector* sector = findSector(toFx(state.pos), state.sectorId);
+        if (!sector) sector = player()->sector;
+        if (!sector) return 0;
+        SecObject* obj = f_.objectAllocate();
+        if (!obj) return 0;
+        f_.objectSetWax(obj, waxes_[sprite]);
+        obj->entityFlags = kProxyFlags;
+        obj->worldWidth = kPlayerRadius;
+        obj->worldHeight = kPlayerHeight;
+        obj->pos = toFx(state.pos);
+        obj->yaw = static_cast<sdk::angle14_t>(angle(state.yaw));
+        obj->pitch = 0;
+        obj->frame = 0;
+        obj->anim = 0;
+        {
+            Suppress guard(*this);
+            f_.sectorAddObject(sector, obj);
+        }
+        const EntityHandle handle = ++nextHandle_;
+        remotes_[handle] = {obj, state.playerId, static_cast<std::uint8_t>(sprite), state.health, 0, 0};
+        return handle;
+    }
+
+    void updateRemote(EntityHandle handle, const RemotePlayerVisual& visual) override {
+        const auto found = remotes_.find(handle);
+        if (found == remotes_.end() || !canCallEngine()) return;
+        Remote& remote = found->second;
+        SecObject* obj = remote.obj;
+        const auto& state = visual.player;
+        const auto now = *g_.curTick;
+        const bool alive = (state.flags & net::Alive) != 0;
+        if (alive && state.health < remote.health) remote.painUntil = now + 48;
+        remote.health = state.health;
+        if (alive) remote.diedAt = 0;
+        else if (!remote.diedAt) remote.diedAt = now;
+
+        obj->pos = toFx(state.pos);
+        obj->yaw = static_cast<sdk::angle14_t>(angle(state.yaw));
+        // A corpse must not block movement or shots.
+        obj->worldWidth = alive ? kPlayerRadius : 0;
+        obj->worldHeight = !alive ? 0 : state.animState == AnimCrouch ? kCrouchHeight : kPlayerHeight;
+
+        // Standard DF actor WAX layout: 0 walk, 1 attack, 3 die, 5 stand, 12 hurt.
+        int anim = 5;
+        if (!alive) anim = 3;
+        else if (now < remote.painUntil) anim = 12;
+        else if ((state.flags & net::Firing) || state.animState == AnimShoot) anim = 1;
+        else if (state.animState == AnimWalk) anim = 0;
+        const sdk::Wax* wax = waxes_[remote.sprite];
+        int frames = waxFrames(wax, anim);
+        if (!frames) frames = waxFrames(wax, anim = 0);
+        if (frames) {
+            const auto step = (alive ? now : now - remote.diedAt) / 18; // 8 frames per second
+            obj->anim = anim;
+            obj->frame = static_cast<std::int32_t>(alive ? step % frames : std::min<std::uint32_t>(step, frames - 1));
+        }
+
+        RSector* sector = findSector(obj->pos, state.sectorId);
+        if (sector && sector != obj->sector) {
+            Suppress guard(*this);
+            f_.sectorAddObject(sector, obj);
+        }
+    }
+
+    void despawnRemote(EntityHandle handle) override {
+        if (!canCallEngine()) {
+            if (remotes_.contains(handle)) defer([this, handle] { despawnRemote(handle); });
+            return;
+        }
+        const auto found = remotes_.find(handle);
+        if (found == remotes_.end()) return; // freed with an earlier level
+        SecObject* obj = found->second.obj;
+        remotes_.erase(found);
+        Suppress guard(*this);
+        f_.objectFree(obj);
+    }
+
+    // ---- rules -------------------------------------------------------------
+    void setCoopRules(const std::optional<net::Rules>& rules) override {
+        rules_ = rules;
+        if (!rules_) {
+            events_.clear();
+            pending_.clear();
+            targets_.clear();
+        }
+    }
+
+    // Generator state is reconciled on the next game tick.
+    void setLocalAiEnabled(bool enabled) override { aiEnabled_ = enabled; }
+
+    // ---- world -------------------------------------------------------------
+    void applyInf(const InfEvent& event) override {
+        if (!canCallEngine()) {
+            defer([this, event] { applyInf(event); });
+            return;
+        }
+        RSector* sector = sectorAt(event.sectorId);
+        if (!sector) return;
+        // Pass the sender's proxy as a "player" so entity masks and teleports act on it.
+        SecObject* entity = proxyFor(event.senderId);
+        const auto flags = entity ? entity->entityFlags : 0;
+        if (entity) entity->entityFlags = sdk::EntityFlag::kPlayer;
+        {
+            Suppress guard(*this);
+            const auto mask = static_cast<std::uint32_t>(event.param);
+            if (event.eventType == 0) {
+                f_.sectorSendMessage(sector, event.msgType, entity, mask);
+            } else if (event.eventType == 1 && sector->walls && event.wallId >= 0 && event.wallId < sector->wallCount) {
+                f_.wallSendMessage(&sector->walls[event.wallId], event.msgType, entity, mask);
+            }
+        }
+        if (entity) entity->entityFlags = flags;
+    }
+
+    std::vector<net::ElevatorState> sampleElevators() const override {
+        std::vector<net::ElevatorState> result;
+        if (!levelReady()) return result;
+        forEachElement<sdk::InfElevator>(*g_.elevators, [&](sdk::InfElevator* e) {
+            const auto id = elevatorIds_.find(e);
+            if (id == elevatorIds_.end() || !e->value) return;
+            const auto state = static_cast<std::uint8_t>((e->flags & 3) | (stopIndex(e) << 2));
+            result.push_back({id->second, *e->value, state});
+        });
+        return result;
+    }
+
+    void applyElevators(std::span<const net::ElevatorState> states) override {
+        if (!canCallEngine()) return; // the host resends continuously
+        std::unordered_map<std::int32_t, sdk::InfElevator*> live;
+        forEachElement<sdk::InfElevator>(*g_.elevators, [&](sdk::InfElevator* e) {
+            if (const auto id = elevatorIds_.find(e); id != elevatorIds_.end()) live[id->second] = e;
+        });
+        const auto now = *g_.curTick;
+        for (const auto& state : states) {
+            const auto found = live.find(state.id);
+            if (found == live.end() || !found->second->value) continue;
+            sdk::InfElevator* e = found->second;
+            const bool moving = state.state & sdk::ElevFlag::kMoving;
+            const int stop = state.state >> 2;
+            const auto drift = std::abs(std::int64_t(*e->value) - state.height);
+            const bool differs = ((e->flags ^ state.state) & 3) || stopIndex(e) != stop ||
+                                 drift > (moving ? 4 * kOne : kOne / 2);
+            if (!differs) {
+                elevatorDrift_.erase(state.id);
+                continue;
+            }
+            // Give a local activation time to reach the host before overriding it.
+            const auto since = elevatorDrift_.try_emplace(state.id, now).first->second;
+            if (now - since < 36) continue;
+            elevatorDrift_.erase(state.id);
+
+            Suppress guard(*this);
+            if (drift > (moving ? 4 * kOne : kOne / 2)) {
+                // Move through the engine so walls and riders follow: a zero-speed
+                // temporary stop is how ElevatorGotoStop snaps as well.
+                sdk::InfStop target{};
+                target.value = state.height;
+                const auto speed = e->speed;
+                const auto accel = e->_x1C;
+                auto* next = e->nextStop;
+                e->speed = 0;
+                e->_x1C = 0;
+                e->nextStop = &target;
+                f_.elevatorUpdatePosition(e);
+                e->speed = speed;
+                e->_x1C = accel;
+                e->nextStop = next;
+            }
+            setStop(e, stop);
+            e->flags = static_cast<std::uint8_t>((e->flags & ~sdk::ElevFlag::kEnabled) |
+                                                 (state.state & sdk::ElevFlag::kEnabled));
+            if (moving) {
+                f_.elevatorStartMoving(e);
+            } else {
+                e->flags &= static_cast<std::uint8_t>(~sdk::ElevFlag::kMoving);
+                e->nextTick = 0xFFFFFFFFu; // hold until the host moves it
+            }
+        }
+    }
+
+    void applyItem(const net::ItemKeyGoalEvent& event, bool, bool localRecipient) override {
+        if (!canCallEngine()) {
+            defer([this, event, localRecipient] { applyItem(event, false, localRecipient); });
+            return;
+        }
+        if (event.kind == net::ItemKind::Key) {
+            if (!localRecipient) return;
+            if (auto* byte = keyByte(event.id)) *byte = 1;
+            showHudMessage("A teammate found a key");
+        } else if (event.kind == net::ItemKind::Goal) {
+            if (event.id < 0 || event.id >= 20 || g_.goals[event.id]) return;
+            const int group = event.id / 10, index = event.id % 10;
+            Suppress guard(*this);
+            f_.missionGoalComplete(nullptr, group, index);
+            // Item goals also advance the level's "complete" sector (see ItemTask).
+            if (group == 1 && collectObjective(index) && *g_.completeSector) {
+                f_.sectorSendMessage(*g_.completeSector, sdk::Msg::kTrigger, nullptr, 0);
+            }
+            showHudMessage("Objective complete");
+        }
+        // Weapon stay is resolved locally in the pickup hook; nothing to apply here.
+    }
+
+    // ---- enemies -----------------------------------------------------------
+    std::vector<EnemyState> sampleEnemies() const override {
+        std::vector<EnemyState> result;
+        if (!levelReady()) return result;
+        result.reserve(enemies_.size());
+        for (std::uint32_t id = 0; id < enemies_.size(); ++id) {
+            const Enemy& enemy = enemies_[id];
+            EnemyState state;
+            state.enemyNetId = id;
+            state.pos = enemy.lastPos;
+            state.sectorId = enemy.lastSector;
+            if (const SecObject* obj = enemy.obj) {
+                state.pos = toNet(obj->pos);
+                state.yaw = angle(obj->yaw);
+                state.sectorId = sectorIndex(obj->sector);
+                state.animState = static_cast<std::uint8_t>(std::clamp(obj->anim, 0, 31));
+                state.frame = static_cast<std::uint8_t>(std::clamp(obj->frame, 0, 31));
+                const auto* damage = damageModule(enemy.actor);
+                state.hp = damage ? wholeUnits(damage->hitPoints) : enemy.killed ? 0 : 1;
+                state.flags = state.hp ? 1 : 0;
+            }
+            result.push_back(state);
+        }
+        return result;
+    }
+
+    void applyEnemySnapshot(std::span<const EnemyState> states) override {
+        if (!canCallEngine()) return;
+        for (const auto& state : states) {
+            if (state.enemyNetId >= enemies_.size()) continue;
+            Enemy& enemy = enemies_[state.enemyNetId];
+            if (!enemy.obj || enemy.killed) continue;
+            if (state.hp == 0) {
+                killEnemy(enemy);
+                continue;
+            }
+            SecObject* obj = enemy.obj;
+            if (enemy.actor) enemy.actor->velocity = {0, 0, 0};
+            obj->pos = toFx(state.pos);
+            obj->yaw = static_cast<sdk::angle14_t>(angle(state.yaw));
+            if (obj->type == sdk::ObjType::Sprite && state.frame < waxFrames(static_cast<sdk::Wax*>(obj->asset), state.animState)) {
+                obj->anim = state.animState;
+                obj->frame = state.frame;
+            }
+            RSector* sector = sectorAt(state.sectorId);
+            if (sector && sector != obj->sector) {
+                Suppress guard(*this);
+                f_.sectorAddObject(sector, obj);
+            }
+        }
+    }
+
+    void redirectEnemyTargets(std::span<const EnemyTargetAssignment> targets) override {
+        targets_.assign(enemies_.size(), 0);
+        for (const auto& assignment : targets) {
+            if (assignment.enemyNetId < targets_.size()) targets_[assignment.enemyNetId] = assignment.target.handle;
+        }
+    }
+
+    std::optional<net::EnemyDamageEvent> damageEnemy(const net::EnemyDamageEvent& request) override {
+        if (!canCallEngine()) {
+            // Applied late; the next enemy snapshot carries the result to clients.
+            defer([this, request] { damageEnemy(request); });
+            return std::nullopt;
+        }
+        if (request.enemyNetId >= enemies_.size()) return std::nullopt;
+        Enemy& enemy = enemies_[request.enemyNetId];
+        if (!enemy.obj || enemy.killed) return std::nullopt;
+        {
+            Suppress guard(*this);
+            // 0x17 reads damage and force from the message args; zero force means the
+            // explosion position only needs to be sane.
+            *g_.msgArg1 = std::int32_t(std::min<std::uint16_t>(request.damage, 1000)) << 16;
+            *g_.msgArg2 = 0;
+            if (g_.explosionPos) *g_.explosionPos = enemy.obj->pos;
+            f_.objectSendMessage(enemy.obj, sdk::Msg::kExplosion, enemyHandler(enemy));
+        }
+        auto result = request;
+        const auto* damage = damageModule(enemy.actor);
+        result.killed = damage && damage->hitPoints <= 0;
+        return result;
+    }
+
+    void applyEnemyDamageResult(const net::EnemyDamageEvent& result) override {
+        if (!result.killed) return;
+        if (!canCallEngine()) {
+            defer([this, result] { applyEnemyDamageResult(result); });
+            return;
+        }
+        if (result.enemyNetId >= enemies_.size()) return;
+        Enemy& enemy = enemies_[result.enemyNetId];
+        if (enemy.obj && !enemy.killed) killEnemy(enemy);
+    }
+
+    // ---- projectiles -------------------------------------------------------
+    void spawnProjectile(const ProjectileDesc& desc) override {
+        if (!canCallEngine() || desc.projType == 0 || desc.projType >= kProjectileTypes) return;
+        const auto pos = toFx(desc.pos);
+        RSector* sector = findSector(pos, -1);
+        if (!sector) return;
+        SecObject* source = proxyFor(desc.ownerId);
+        int owner = desc.ownerId;
+        // The host also forwards enemy shots under its own id: they start far from it.
+        if (desc.ownerId == net::kHostId && (!source || distance(source->pos, pos) > 10 * kOne)) {
+            if (SecObject* shooter = nearestEnemy(pos, 12 * kOne)) {
+                source = shooter;
+                owner = kOwnerEnemy;
+            }
+        }
+        Suppress guard(*this);
+        auto* proj = f_.projectileCreate(desc.projType, sector, pos.x, pos.y, pos.z, source);
+        if (!proj || !proj->logic.obj) return;
+        proj->excludeObj = source;
+        const double x = desc.dir.x, y = desc.dir.y, z = desc.dir.z;
+        const double length = std::sqrt(x * x + y * y + z * z);
+        if (length > 0 && desc.speed > 0) {
+            constexpr double kToAngle = double(sdk::kAngleFull) / (2 * std::numbers::pi);
+            const auto yaw = static_cast<std::int16_t>(std::lround(std::atan2(x, z) * kToAngle));
+            const auto pitch = static_cast<std::int16_t>(std::lround(std::asin(std::clamp(-y / length, -1.0, 1.0)) * kToAngle));
+            const auto speed = proj->speed;
+            proj->speed = desc.speed;
+            f_.projectileSetDirection(proj, pitch, yaw);
+            proj->speed = speed;
+        }
+        // Clients only draw it. The host keeps damage so teammate hits register there.
+        if (client()) proj->damage = 0;
+        owners_[proj->logic.obj] = owner;
+    }
+
+    void spawnExplosion(const net::ExplosionEvent& explosion) override {
+        if (!canCallEngine() || explosion.expType >= kEffectTypes) return;
+        const auto pos = toFx(explosion.pos);
+        RSector* sector = findSector(pos, explosion.sectorId);
+        if (!sector) return;
+        rememberEffect(pos.x, pos.z, explosion.ownerId);
+        Suppress guard(*this);
+        f_.effectSpawn(explosion.expType, sector, pos.x, pos.y, pos.z, proxyFor(explosion.ownerId));
+    }
+
+    // ---- combat and respawn ------------------------------------------------
+    void applyPlayerCombat(const net::PlayerCombatEvent& event) override {
+        if (!canCallEngine()) {
+            defer([this, event] { applyPlayerCombat(event); });
+            return;
+        }
+        if (!event.damage || *g_.playerDead) return;
+        if (event.attackerId < net::kMaxPlayers && (!rules_ || !rules_->friendlyFire)) return;
+        Suppress guard(*this);
+        f_.playerApplyDamage(0, std::int32_t(std::min<std::uint16_t>(event.damage, 1000)) << 16, true);
+    }
+
+    std::optional<RespawnLocation> chooseRespawn(std::uint8_t playerId) const override {
+        if (!levelReady()) return std::nullopt;
+        const SecObject* mate{};
+        if (playerId != net::kHostId && !*g_.playerDead && player()->sector) mate = player();
+        for (const auto& [handle, remote] : remotes_) {
+            if (!mate && remote.playerId != playerId && remote.obj->worldWidth && remote.obj->sector) mate = remote.obj;
+        }
+        if (mate) {
+            // Step behind the teammate so the two bodies do not overlap.
+            auto pos = mate->pos;
+            const double radians = angle(mate->yaw) * 2 * std::numbers::pi / sdk::kAngleFull;
+            const auto x = pos.x - static_cast<fixed16_16>(std::sin(radians) * 4 * kOne);
+            const auto z = pos.z - static_cast<fixed16_16>(std::cos(radians) * 4 * kOne);
+            if (f_.sectorPointInside(mate->sector, x, z)) {
+                pos.x = x;
+                pos.z = z;
+            }
+            return RespawnLocation{toNet(pos), sectorIndex(mate->sector)};
+        }
+        if (startSector_ < 0) return std::nullopt;
+        return RespawnLocation{toNet(startPos_), startSector_};
+    }
+
+    void respawnLocal(const RespawnLocation& location) override {
+        if (!canCallEngine()) {
+            defer([this, location] { respawnLocal(location); });
+            return;
+        }
+        if (!*g_.playerDead) return;
+        auto pos = toFx(location.pos);
+        RSector* sector = findSector(pos, location.sectorId);
+        if (!sector) {
+            sector = sectorAt(startSector_);
+            pos = startPos_;
+        }
+        if (!sector) return;
+        Suppress guard(*this);
+        revive();
+        f_.playerResetMotion();
+        SecObject* obj = player();
+        obj->pos = pos;
+        *g_.playerYPos = pos.y;
+        f_.playerSetSector(sector);
+        *g_.invulnUntilTick = *g_.curTick + 0x1B0;
+        f_.weaponSetImmediate(*g_.curWeapon);
+        showHudMessage("You have respawned");
+    }
 
 private:
-    // The verified main-tick detour calls this after the engine updates player state.
-    void mainTick() { if (onTick_) onTick_(context_); }
+    // Suppresses capture while the bridge itself drives the engine.
+    struct Suppress {
+        explicit Suppress(EngineBridge& b) : bridge(b) { ++bridge.suppress_; }
+        ~Suppress() { --bridge.suppress_; }
+        Suppress(const Suppress&) = delete;
+        EngineBridge& bridge;
+    };
+
+    // Makes AI code see a remote player as "the player" for one non-yielding call.
+    struct TargetSwap {
+        TargetSwap(EngineBridge& b, SecObject* actor) : bridge(b) {
+            if (bridge.swappedPlayer_ || !bridge.host() || !bridge.levelReady()) return;
+            const auto enemy = bridge.enemyByObject_.find(actor);
+            if (enemy == bridge.enemyByObject_.end() || enemy->second >= bridge.targets_.size()) return;
+            const auto remote = bridge.remotes_.find(bridge.targets_[enemy->second]);
+            if (remote == bridge.remotes_.end()) return;
+            SecObject* proxy = remote->second.obj;
+            if (!proxy->worldWidth || !proxy->sector) return;
+            bridge.swappedTarget_ = proxy;
+            bridge.swappedId_ = remote->second.playerId;
+            bridge.applySwap();
+            active = true;
+        }
+        ~TargetSwap() { if (active) bridge.restoreSwap(); }
+        TargetSwap(const TargetSwap&) = delete;
+
+        EngineBridge& bridge;
+        bool active{};
+    };
+
+    // ---- small helpers -----------------------------------------------------
+    void applySwap() {
+        savedEye_ = {*g_.eyeX, *g_.eyeY, *g_.eyeZ};
+        savedDead_ = *g_.playerDead;
+        swappedPlayer_ = *g_.playerObject;
+        *g_.playerObject = swappedTarget_;
+        *g_.eyeX = swappedTarget_->pos.x;
+        *g_.eyeY = swappedTarget_->pos.y - kPlayerHeight;
+        *g_.eyeZ = swappedTarget_->pos.z;
+        *g_.playerDead = 0;
+    }
+    void restoreSwap() {
+        if (!swappedPlayer_) return;
+        *g_.playerObject = std::exchange(swappedPlayer_, nullptr);
+        *g_.eyeX = savedEye_.x;
+        *g_.eyeY = savedEye_.y;
+        *g_.eyeZ = savedEye_.z;
+        *g_.playerDead = savedDead_;
+    }
+    SecObject* player() const { return swappedPlayer_ ? swappedPlayer_ : *g_.playerObject; }
+    bool levelReady() const {
+        return !installed_.empty() && !loading_ && tablesBuilt_ && *g_.gameMode == 1 && player() &&
+               *g_.sectors && *g_.sectorCount > 0;
+    }
+    bool canCallEngine() const { return gameThread_ == GetCurrentThreadId() && levelReady(); }
+    bool inSession() const { return rules_.has_value(); }
+    bool host() const { return inSession() && aiEnabled_; }
+    bool client() const { return inSession() && !aiEnabled_; }
+    bool capturing() const { return inSession() && !suppress_ && levelReady(); }
+
+    void defer(std::function<void()> action) {
+        // Only meaningful while the same level stays loaded.
+        if (levelReady() && deferred_.size() < 512) deferred_.push_back(std::move(action));
+    }
+
+    sdk::AgentRecord* currentAgent() const {
+        const auto index = *g_.agentIndex;
+        return index >= 0 && index < 14 ? &g_.agents[index] : nullptr;
+    }
+
+    RSector* sectorAt(std::int32_t index) const {
+        return *g_.sectors && index >= 0 && index < *g_.sectorCount ? *g_.sectors + index : nullptr;
+    }
+    std::int32_t sectorIndex(const RSector* sector) const {
+        if (!sector || !*g_.sectors) return -1;
+        const auto index = sector - *g_.sectors;
+        return index >= 0 && index < *g_.sectorCount ? static_cast<std::int32_t>(index) : -1;
+    }
+    RSector* findSector(const sdk::Vec3Fx& pos, std::int32_t hint) const {
+        if (RSector* sector = sectorAt(hint); sector && pos.y >= sector->ceilingHeight &&
+            pos.y <= sector->floorHeight && f_.sectorPointInside(sector, pos.x, pos.z)) return sector;
+        if (RSector* sector = f_.sectorWhich3D(pos.x, pos.y, pos.z)) return sector;
+        return f_.sectorWhich2D(pos.x, pos.z);
+    }
+
+    static std::int64_t distance(const sdk::Vec3Fx& a, const sdk::Vec3Fx& b) {
+        return std::abs(std::int64_t(a.x) - b.x) + std::abs(std::int64_t(a.y) - b.y) + std::abs(std::int64_t(a.z) - b.z);
+    }
+
+    SecObject* proxyFor(std::uint8_t playerId) const {
+        for (const auto& [handle, remote] : remotes_) {
+            if (remote.playerId == playerId) return remote.obj;
+        }
+        return nullptr;
+    }
+    const Remote* remoteFor(const SecObject* obj) const {
+        for (const auto& [handle, remote] : remotes_) {
+            if (remote.obj == obj) return &remote;
+        }
+        return nullptr;
+    }
+
+    SecObject* nearestEnemy(const sdk::Vec3Fx& pos, std::int64_t limit) const {
+        SecObject* best{};
+        for (const auto& enemy : enemies_) {
+            if (enemy.obj && distance(enemy.obj->pos, pos) < limit) {
+                limit = distance(enemy.obj->pos, pos);
+                best = enemy.obj;
+            }
+        }
+        return best;
+    }
+
+    int pickWax(std::uint8_t wanted) const {
+        if (wanted < waxes_.size() && waxes_[wanted]) return wanted;
+        for (std::size_t i = 0; i < waxes_.size(); ++i) {
+            if (waxes_[i]) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    const sdk::DamageModule* damageModule(const sdk::ActorDispatch* actor) const {
+        if (!actor) return nullptr;
+        for (const auto* module : actor->modules) {
+            if (module && reinterpret_cast<std::uintptr_t>(module->func) == damageFuncAddress_) {
+                return reinterpret_cast<const sdk::DamageModule*>(module);
+            }
+        }
+        return nullptr;
+    }
+    void* enemyHandler(const Enemy& enemy) const {
+        return enemy.actor ? reinterpret_cast<void*>(f_.actorHandleMessage) : nullptr;
+    }
+    void killEnemy(Enemy& enemy) {
+        enemy.killed = true;
+        Suppress guard(*this);
+        if (enemy.actor) enemy.actor->flags &= ~1u; // a sleeping actor never plays its death
+        f_.objectSendMessage(enemy.obj, sdk::Msg::kInstantKill, enemyHandler(enemy));
+    }
+
+    int stopIndex(const sdk::InfElevator* e) const {
+        int index = 0, result = 63;
+        forEachElement<sdk::InfStop>(e->stops, [&](sdk::InfStop* stop) {
+            if (stop == e->nextStop && index < 63) result = index;
+            ++index;
+        });
+        return result;
+    }
+    static void setStop(sdk::InfElevator* e, int wanted) {
+        if (!e->stops) return;
+        auto* node = e->stops->head;
+        for (int i = 0; node && i < wanted; ++i) node = node->next;
+        if (!node) return;
+        // The elevator advances from the stop list cursor, as ElevatorGotoStop sets it.
+        e->stops->iter = node;
+        e->stops->iterPrev = node;
+        e->nextStop = static_cast<sdk::InfStop*>(node->payload());
+    }
+
+    std::uint8_t* keyByte(std::int32_t item) const {
+        auto& i = *g_.info;
+        switch (static_cast<sdk::ItemId>(item)) {
+        case sdk::ItemId::RedKey: return &i.redKey;
+        case sdk::ItemId::YellowKey: return &i.yellowKey;
+        case sdk::ItemId::BlueKey: return &i.blueKey;
+        case sdk::ItemId::Code1: return &i.code1;
+        case sdk::ItemId::Code2: return &i.code2;
+        case sdk::ItemId::Code3: return &i.code3;
+        case sdk::ItemId::Code4: return &i.code4;
+        case sdk::ItemId::Code5: return &i.code5;
+        case sdk::ItemId::Code6: return &i.code6;
+        default: return nullptr;
+        }
+    }
+
+    template<class F>
+    void forEachObject(F&& f) const {
+        for (std::int32_t s = 0; s < *g_.sectorCount; ++s) {
+            const RSector& sector = (*g_.sectors)[s];
+            if (!sector.objectList) continue;
+            for (std::int32_t i = 0; i < sector.objectCapacity; ++i) {
+                if (SecObject* obj = sector.objectList[i]) f(obj);
+            }
+        }
+    }
+
+    // Removes the objective item a teammate already picked up, so it cannot count twice.
+    bool collectObjective(int goalIndex) {
+        const int wanted = goalIndex == 5 ? 3 : goalIndex; // ItemTask's item -> goal mapping
+        if (wanted < 0 || wanted > 4) return false;
+        SecObject* found{};
+        forEachObject([&](SecObject* obj) {
+            const auto* item = itemLogic(obj);
+            if (item && item->category == sdk::ItemCategory::Objective && static_cast<int>(item->itemId) == wanted) found = obj;
+        });
+        if (!found) return false;
+        if (auto* flag = itemLogic(found)->flag) *flag = 1;
+        forget(found);
+        f_.objectFree(found);
+        return true;
+    }
+
+    void revive() {
+        *g_.playerDead = 0;
+        *g_.health = 100;
+        *g_.shields = 100;
+        *reinterpret_cast<std::int32_t*>(reinterpret_cast<std::byte*>(g_.health) + 0x14) = 0; // health fraction
+    }
+
+    void rememberEffect(fixed16_16 x, fixed16_16 z, int owner) {
+        effects_[nextEffect_++ % effects_.size()] = {x, z, owner, *g_.curTick};
+    }
+    int explosionOwner() const {
+        if (!g_.explosionPos) return kOwnerNone;
+        for (const auto& effect : effects_) {
+            if (effect.x == g_.explosionPos->x && effect.z == g_.explosionPos->z &&
+                *g_.curTick - effect.tick < sdk::kTicksPerSecond) return effect.owner;
+        }
+        return kOwnerNone;
+    }
+    int projectileOwner(const sdk::ProjectileLogic* proj) const {
+        if (!proj) return kOwnerNone;
+        if (const auto found = owners_.find(proj->logic.obj); found != owners_.end()) return found->second;
+        if (proj->source == player()) return kOwnerSelf;
+        return enemyByObject_.contains(proj->source) ? kOwnerEnemy : kOwnerNone;
+    }
+
+    // ---- level lifetime ----------------------------------------------------
+    void clearLevel() {
+        tablesBuilt_ = false;
+        waxes_.fill(nullptr);
+        enemies_.clear();
+        enemyByObject_.clear();
+        targets_.clear();
+        remotes_.clear();
+        elevatorIds_.clear();
+        elevatorDrift_.clear();
+        generators_.clear();
+        generatorsParked_ = false;
+        levelWeapons_.clear();
+        pending_.clear();
+        owners_.clear();
+        effects_ = {};
+        deferred_.clear();
+        events_.clear();
+        pendingWeapon_ = -1;
+        startSector_ = -1;
+    }
+
+    // Game thread, right after a level finished loading.
+    void buildLevel(bool loadSprites) {
+        if (!*g_.sectors || *g_.sectorCount <= 0) return;
+        if (loadSprites) {
+            for (std::size_t i = 0; i < net::kSprites.size(); ++i) {
+                if (f_.fileResolve(net::kSprites[i], "spr\\", g_.filePath) & 0xFF) waxes_[i] = f_.waxLoad();
+                if (!waxes_[i]) Logger::instance().write(LogLevel::warning, std::string("Sprite not loaded: ") + net::kSprites[i]);
+            }
+        }
+        forEachObject([&](SecObject* obj) {
+            forEachLogic(obj, [&](sdk::Logic* logic) {
+                const auto type = static_cast<std::uint32_t>(logic->type);
+                if (type <= static_cast<std::uint32_t>(sdk::LogicType::Welder) && !enemyByObject_.contains(obj)) {
+                    enemyByObject_[obj] = static_cast<std::uint32_t>(enemies_.size());
+                    auto* actor = logic->type == sdk::LogicType::Actor ? reinterpret_cast<sdk::ActorDispatch*>(logic) : nullptr;
+                    enemies_.push_back({obj, actor, toNet(obj->pos), sectorIndex(obj->sector), false});
+                } else if (logic->type == sdk::LogicType::Generator) {
+                    auto* remaining = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::byte*>(logic) + 0x5C);
+                    generators_.push_back({obj, remaining, *remaining});
+                } else if (logic->type == sdk::LogicType::Item) {
+                    if (reinterpret_cast<sdk::ItemLogic*>(logic)->category == sdk::ItemCategory::Weapon) levelWeapons_.insert(obj);
+                }
+            });
+        });
+        std::int32_t id = 0;
+        forEachElement<sdk::InfElevator>(*g_.elevators, [&](sdk::InfElevator* e) { elevatorIds_[e] = id++; });
+        if (const SecObject* obj = player(); obj && obj->sector) {
+            startPos_ = obj->pos;
+            startSector_ = sectorIndex(obj->sector);
+        }
+        tablesBuilt_ = true;
+        char text[128];
+        std::snprintf(text, sizeof text, "Level tables: %zu enemies, %d elevators, %zu generators, %d sectors",
+                      enemies_.size(), id, generators_.size(), *g_.sectorCount);
+        Logger::instance().write(LogLevel::info, text);
+    }
+
+    // The object is going away: drop every reference to it.
+    void forget(SecObject* obj) {
+        if (const auto shot = pending_.find(obj); shot != pending_.end()) {
+            publishShot(shot->second); // the logic is still valid here
+            pending_.erase(shot);
+        }
+        owners_.erase(obj);
+        levelWeapons_.erase(obj);
+        if (const auto found = enemyByObject_.find(obj); found != enemyByObject_.end()) {
+            Enemy& enemy = enemies_[found->second];
+            enemy.lastPos = toNet(obj->pos);
+            enemy.lastSector = sectorIndex(obj->sector);
+            enemy.obj = nullptr;
+            enemy.actor = nullptr;
+            enemyByObject_.erase(found);
+        }
+        std::erase_if(generators_, [obj](const Generator& g) { return g.obj == obj; });
+        std::erase_if(remotes_, [obj](const auto& entry) { return entry.second.obj == obj; });
+    }
+
+    void publishShot(const PendingShot& shot) {
+        // Read after the shooter set it up: velocity at +0x60, +0x64, +0x68.
+        const double x = projField(shot.proj, 0x60), y = projField(shot.proj, 0x64), z = projField(shot.proj, 0x68);
+        const double length = std::sqrt(x * x + y * y + z * z);
+        ProjectileDesc desc;
+        desc.projType = shot.type;
+        desc.pos = shot.pos;
+        if (length > 0) {
+            desc.dir = {static_cast<fixed16_16>(x / length * kOne), static_cast<fixed16_16>(y / length * kOne),
+                        static_cast<fixed16_16>(z / length * kOne)};
+            desc.speed = static_cast<fixed16_16>(std::min(length, 2147000000.0));
+        }
+        desc.damage = wholeUnits(shot.proj->damage);
+        events_.emplace_back(desc);
+    }
+
+    // ---- ticks -------------------------------------------------------------
+    void mainTick() {
+        if (tickBusy_.exchange(true)) return;
+        if (onTick_) onTick_(context_);
+        tickBusy_ = false;
+    }
+
+    void gameTick() {
+        if (loading_ || installed_.empty() || !*g_.playerObject || *g_.gameMode != 1) return;
+        if (tickBusy_.exchange(true)) return;
+        gameThread_ = GetCurrentThreadId();
+        // Hooked into an already running mission. Enemy ids may then differ between
+        // peers (some may be dead already); the next level load fixes that.
+        if (!tablesBuilt_) {
+            ++levelInstance_;
+            buildLevel(true);
+        }
+        if (levelReady()) {
+            const bool park = client();
+            if (park != generatorsParked_) {
+                for (auto& generator : generators_) {
+                    if (park) generator.saved = std::exchange(*generator.remaining, 0);
+                    else *generator.remaining = generator.saved;
+                }
+                generatorsParked_ = park;
+            }
+            for (const auto& action : std::exchange(deferred_, {})) action();
+            for (const auto& [obj, shot] : pending_) publishShot(shot);
+            pending_.clear();
+            if (pendingWeapon_ >= 0) f_.playerRequestWeapon(std::exchange(pendingWeapon_, -1));
+            if (events_.size() > 1024) events_.clear(); // nobody is draining
+        }
+        if (onTick_) onTick_(context_);
+        gameThread_ = 0;
+        tickBusy_ = false;
+        // The mission-fail branch is inline in PlayerTask; hide the keys that reach it.
+        if (rules_ && rules_->doomRespawn && !loading_ && *g_.playerDead) *g_.inputBits &= ~kInputRespawn;
+    }
+
+    // ---- detours -----------------------------------------------------------
+    static std::uint64_t hookKexGameTick(void* self) {
+        auto& b = *g_bridge;
+        // Menus, briefings and pause only: the game thread never ticks us there.
+        if (!b.installed_.empty() && !b.loading_ &&
+            (*b.g_.gameMode != 1 || *b.g_.paused || !*b.g_.playerObject)) {
+            b.mainTick();
+        }
+        return b.f_.kexGameTick(self);
+    }
+
+    static void hookPlayerUpdateMovement() {
+        g_bridge->f_.playerUpdateMovement();
+        g_bridge->gameTick();
+    }
+
+    static std::uint64_t hookLevelLoad(const char* name, void* unused) {
+        auto& b = *g_bridge;
+        b.loading_ = true;
+        b.clearLevel();
+        const auto result = b.f_.levelLoad(name, unused);
+        if (!b.installed_.empty() && (result & 0xFF)) {
+            ++b.levelInstance_;
+            b.buildLevel(true);
+        }
+        b.loading_ = false;
+        return result;
+    }
+
+    static void hookMissionCleanup() {
+        auto& b = *g_bridge;
+        b.loading_ = true;
+        b.clearLevel(); // before the level allocator is released
+        b.f_.missionCleanup();
+        b.loading_ = false;
+    }
+
+    static void hookSectorSendMessage(RSector* sector, std::int32_t msg, SecObject* entity, std::uint32_t event) {
+        auto& b = *g_bridge;
+        if (b.capturing() && entity && entity == b.player() && sector && linksListen(sector->infLink, event)) {
+            const auto index = b.sectorIndex(sector);
+            if (index >= 0) b.events_.emplace_back(InfEvent{0, 0, index, -1, 0, msg, static_cast<std::int32_t>(event)});
+        }
+        b.f_.sectorSendMessage(sector, msg, entity, event);
+    }
+
+    static void hookWallSendMessage(RWall* wall, std::int32_t msg, SecObject* entity, std::uint32_t event) {
+        auto& b = *g_bridge;
+        if (b.capturing() && entity && entity == b.player() && wall && linksListen(wall->infLink, event)) {
+            const auto index = b.sectorIndex(wall->sector);
+            if (index >= 0 && wall->sector->walls) {
+                const auto wallIndex = static_cast<std::int32_t>(wall - wall->sector->walls);
+                if (wallIndex >= 0 && wallIndex < wall->sector->wallCount) {
+                    b.events_.emplace_back(InfEvent{0, 1, index, wallIndex, 0, msg, static_cast<std::int32_t>(event)});
+                }
+            }
+        }
+        b.f_.wallSendMessage(wall, msg, entity, event);
+    }
+
+    static void hookMissionGoalComplete(void* unused, std::int32_t group, std::int32_t index) {
+        auto& b = *g_bridge;
+        const bool valid = group >= 0 && group < 2 && index >= 0 && index < 10;
+        if (valid && b.capturing() && !b.g_.goals[group * 10 + index]) {
+            b.events_.emplace_back(net::ItemKeyGoalEvent{0, net::ItemKind::Goal, group * 10 + index, -1, -1});
+        }
+        b.f_.missionGoalComplete(unused, group, index);
+    }
+
+    static void hookObjectSendMessage(SecObject* obj, std::int32_t msg, void* localFunc) {
+        auto& b = *g_bridge;
+        if (!obj) return b.f_.objectSendMessage(obj, msg, localFunc);
+        // A swapped AI call can hit the real player: its task must see the real globals.
+        if (b.swappedPlayer_ && obj == b.swappedPlayer_) {
+            b.restoreSwap();
+            hookObjectSendMessage(obj, msg, localFunc);
+            b.applySwap(); // re-saves, so a death during this call survives
+            return;
+        }
+        if (!b.capturing()) return b.f_.objectSendMessage(obj, msg, localFunc);
+        if (msg == sdk::Msg::kPickup) return b.pickup(obj, localFunc);
+        if (msg == sdk::Msg::kProjectileDamage || msg == sdk::Msg::kExplosion || msg == sdk::Msg::kInstantKill) {
+            if (b.damageMessage(obj, msg)) return;
+        }
+        b.f_.objectSendMessage(obj, msg, localFunc);
+    }
+
+    // Returns true when the engine must not apply this damage.
+    bool damageMessage(SecObject* victim, std::int32_t msg) {
+        int owner = kOwnerNone;
+        fixed16_16 amount = 0;
+        if (msg == sdk::Msg::kProjectileDamage) {
+            const auto* proj = reinterpret_cast<const sdk::ProjectileLogic*>(*g_.msgEntity);
+            owner = projectileOwner(proj);
+            if (proj) amount = proj->damage;
+        } else if (msg == sdk::Msg::kExplosion) {
+            owner = explosionOwner();
+            amount = *g_.msgArg1;
+        }
+        const bool teammate = owner >= 0;
+        if (victim == player()) {
+            if (client()) return teammate || owner == kOwnerEnemy; // the host sends it
+            return teammate && !rules_->friendlyFire;
+        }
+        if (const Remote* remote = remoteFor(victim)) {
+            // Environment damage and self splash are simulated on the victim's machine.
+            if (host() && amount > 0 && owner != kOwnerNone && owner != remote->playerId &&
+                (owner == kOwnerEnemy || rules_->friendlyFire)) {
+                const std::uint8_t attacker = owner == kOwnerEnemy ? net::kNoPlayer :
+                    owner == kOwnerSelf ? net::kHostId : static_cast<std::uint8_t>(owner);
+                events_.emplace_back(net::PlayerCombatEvent{remote->playerId, attacker, wholeUnits(amount), false, {}, -1});
+            }
+            return true; // proxies have no logic to deliver to
+        }
+        if (const auto found = enemyByObject_.find(victim); found != enemyByObject_.end()) {
+            if (client()) {
+                if (owner == kOwnerSelf && amount > 0) {
+                    events_.emplace_back(net::EnemyDamageEvent{0, static_cast<std::uint8_t>(std::clamp(*g_.curWeapon, 0, 255)),
+                        found->second, wholeUnits(amount), toNet(victim->pos), false});
+                }
+                return true;
+            }
+            return teammate; // the shooter reports it
+        }
+        return false;
+    }
+
+    void pickup(SecObject* obj, void* localFunc) {
+        const auto* item = *g_.msgEntity == player() && !*g_.playerDead ? itemLogic(obj) : nullptr;
+        if (!item) return f_.objectSendMessage(obj, sdk::Msg::kPickup, localFunc);
+        if (rules_->weaponStay && item->category == sdk::ItemCategory::Weapon && levelWeapons_.contains(obj) &&
+            item->flag && item->value) {
+            // Doom style: take it once, leave it in the world for everyone else.
+            if (!*item->flag) {
+                *item->flag = 1;
+                *item->value = std::clamp(*item->value + item->amount, 0, std::max(item->maxValue, 0));
+                pendingWeapon_ = item->weaponId;
+                f_.hudMessage(item->msgId);
+            }
+            return;
+        }
+        const auto id = static_cast<std::int32_t>(item->itemId);
+        const std::uint8_t* key = keyByte(id);
+        const bool had = key && *key;
+        f_.objectSendMessage(obj, sdk::Msg::kPickup, localFunc); // may free the item
+        if (rules_->sharedKeys && key && !had && *key) {
+            events_.emplace_back(net::ItemKeyGoalEvent{0, net::ItemKind::Key, id, -1, -1});
+        }
+    }
+
+    static void hookObjectFree(SecObject* obj) {
+        auto& b = *g_bridge;
+        if (obj && !b.loading_) b.forget(obj);
+        b.f_.objectFree(obj);
+    }
+
+    static sdk::ProjectileLogic* hookProjectileCreate(std::uint32_t type, RSector* sector, std::int32_t x,
+                                                      std::int32_t y, std::int32_t z, SecObject* source) {
+        auto& b = *g_bridge;
+        auto* proj = b.f_.projectileCreate(type, sector, x, y, z, source);
+        if (!proj || !proj->logic.obj || !b.capturing()) return proj;
+        const bool own = source && source == b.player();
+        const bool enemy = !own && b.enemyByObject_.contains(source);
+        if (own) b.owners_[proj->logic.obj] = kOwnerSelf;
+        if (enemy) b.owners_[proj->logic.obj] = kOwnerEnemy;
+        if (!own && b.client()) proj->damage = 0; // suppressed AI that still fires
+        // Punches (type 0) are replicated by their hit effect instead.
+        if (type != 0 && type < kProjectileTypes && (own || (enemy && b.host()))) {
+            b.pending_[proj->logic.obj] = {proj, static_cast<std::uint8_t>(type), {x, y, z}};
+        }
+        return proj;
+    }
+
+    static void hookEffectSpawn(std::int32_t type, RSector* sector, std::int32_t x, std::int32_t y, std::int32_t z,
+                                SecObject* exclude) {
+        auto& b = *g_bridge;
+        if (type >= 0 && type < kEffectTypes && sector && b.capturing()) {
+            int owner = kOwnerNone;
+            for (const auto& [obj, who] : b.owners_) {
+                if (obj->pos.x == x && obj->pos.z == z) owner = who;
+            }
+            if (exclude && exclude == b.player()) {
+                owner = kOwnerSelf;
+                b.events_.emplace_back(net::ExplosionEvent{0, static_cast<std::uint8_t>(type), {x, y, z}, b.sectorIndex(sector)});
+            }
+            if (owner != kOwnerNone) b.rememberEffect(x, z, owner);
+        }
+        b.f_.effectSpawn(type, sector, x, y, z, exclude);
+    }
+
+    static void hookPlayerApplyDamage(std::int32_t healthDamage, std::int32_t shieldDamage, bool playSound) {
+        const auto caller = DF_RETURN_ADDRESS();
+        auto& b = *g_bridge;
+        if (b.swappedPlayer_) { // melee aimed at a remote player
+            const auto amount = wholeUnits(static_cast<fixed16_16>(std::min<std::int64_t>(
+                std::int64_t(healthDamage) + shieldDamage, 1000 * kOne)));
+            if (amount) b.events_.emplace_back(net::PlayerCombatEvent{b.swappedId_, net::kNoPlayer, amount, false, {}, -1});
+            return;
+        }
+        if (!b.suppress_ && b.client()) {
+            const bool ownCode = caller - b.playerTaskStart_ < kPlayerTaskSize ||
+                                 caller - b.movementStart_ < kPlayerMovementSize;
+            if (!ownCode) return; // local enemy melee; the host decides those hits
+        }
+        b.f_.playerApplyDamage(healthDamage, shieldDamage, playSound);
+    }
+
+    static void hookRespawnFromMenu() {
+        auto& b = *g_bridge;
+        RSector* sector = b.levelReady() ? b.sectorAt(b.startSector_) : nullptr;
+        if (!b.rules_ || !b.rules_->doomRespawn || !sector) return b.f_.respawnFromMenu();
+        // Force the checkpoint branch (never mission fail) so the engine closes its menu.
+        sdk::SafeSpot spot{sector, b.startPos_.x, b.startPos_.z, *b.g_.playerYaw};
+        auto* previous = std::exchange(*b.g_.safeSpot, &spot);
+        const auto lives = *b.g_.lives;
+        if (!lives) *b.g_.lives = 1;
+        {
+            Suppress guard(b);
+            b.f_.respawnFromMenu();
+        }
+        *b.g_.lives = lives;
+        *b.g_.safeSpot = previous;
+        b.revive();
+    }
+
+    static std::int32_t hookActorAttack(sdk::ActorModule* module, void* moveModule) {
+        auto& b = *g_bridge;
+        if (b.client() && b.levelReady() && *b.g_.msg == sdk::Msg::kRun) return static_cast<std::int32_t>(*b.g_.curTick + 145);
+        TargetSwap swap(b, module ? module->obj : nullptr);
+        return b.f_.actorAttack(module, moveModule);
+    }
+
+    static std::int32_t hookActorAttack2(sdk::ActorModule* module, void* moveModule) {
+        auto& b = *g_bridge;
+        if (b.client() && b.levelReady() && *b.g_.msg == sdk::Msg::kRun) return static_cast<std::int32_t>(*b.g_.curTick + 145);
+        TargetSwap swap(b, module ? module->obj : nullptr);
+        return b.f_.actorAttack2(module, moveModule);
+    }
+
+    static std::uint64_t hookActorIsPlayerVisible(SecObject* obj, void* arg2, std::int16_t fov, std::int32_t dist) {
+        auto& b = *g_bridge;
+        if (b.client() && b.levelReady()) return 0; // keeps sleeping actors and turrets idle
+        // Only generic actors: other readers aim with globals outside this call.
+        const auto found = b.enemyByObject_.find(obj);
+        const bool actor = found != b.enemyByObject_.end() && b.enemies_[found->second].actor;
+        TargetSwap swap(b, actor ? obj : nullptr);
+        return b.f_.actorIsPlayerVisible(obj, arg2, fov, dist);
+    }
+
     GameTick onTick_{};
     void* context_{};
+    Functions f_;
+    Globals g_;
+    std::uintptr_t base_{}, playerTaskStart_{}, movementStart_{}, damageFuncAddress_{};
+    bool exactBuild_{};
     std::vector<void*> installed_;
     std::vector<HookStatus> status_;
+
+    std::atomic<bool> tickBusy_{}, loading_{};
+    std::atomic<DWORD> gameThread_{}; // set only while gameTick runs
+    int suppress_{};
+    std::optional<net::Rules> rules_;
+    bool aiEnabled_{true};
+    std::uint64_t levelInstance_{};
+    int lastDeferredWarp_{};
+
+    // per level
+    bool tablesBuilt_{}, generatorsParked_{};
+    std::array<sdk::Wax*, net::kSprites.size()> waxes_{};
+    std::vector<Enemy> enemies_;
+    std::unordered_map<const SecObject*, std::uint32_t> enemyByObject_;
+    std::vector<EntityHandle> targets_; // by enemy id; 0 = the local player
+    std::map<EntityHandle, Remote> remotes_;
+    EntityHandle nextHandle_{};
+    std::unordered_map<const sdk::InfElevator*, std::int32_t> elevatorIds_;
+    std::unordered_map<std::int32_t, std::uint32_t> elevatorDrift_;
+    std::vector<Generator> generators_;
+    std::unordered_set<const SecObject*> levelWeapons_;
+    std::unordered_map<SecObject*, PendingShot> pending_;
+    std::unordered_map<SecObject*, int> owners_; // live projectile objects
+    std::array<EffectOwner, 64> effects_{};
+    std::size_t nextEffect_{};
+    std::vector<std::function<void()>> deferred_;
+    std::vector<EngineEvent> events_;
+    int pendingWeapon_{-1};
+    sdk::Vec3Fx startPos_{};
+    std::int32_t startSector_{-1};
+
+    SecObject* swappedPlayer_{};
+    SecObject* swappedTarget_{};
+    std::uint8_t swappedId_{}, savedDead_{};
+    sdk::Vec3Fx savedEye_{};
 };
 } // namespace
 

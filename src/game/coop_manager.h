@@ -45,6 +45,8 @@ private:
     net::SessionView view_;
     LocalPlayerSnapshot local_;
     std::array<Remote, net::kMaxPlayers> remotes_{};
+    // Survives level changes so join and leave are announced once.
+    std::array<std::pair<std::uint32_t, std::string>, net::kMaxPlayers> roster_{};
     std::map<std::uint32_t, EnemyTrack> enemies_;
     std::array<std::optional<std::uint64_t>, net::kMaxPlayers> respawnAt_{};
     std::array<bool, net::kMaxPlayers> respawnIssued_{};

@@ -66,6 +66,7 @@ public:
     virtual void applyPlayerCombat(const net::PlayerCombatEvent& event) = 0;
     virtual std::optional<RespawnLocation> chooseRespawn(std::uint8_t playerId) const = 0;
     virtual void respawnLocal(const RespawnLocation& location) = 0;
+    virtual void showHudMessage(std::string_view) {} // optional native HUD line
 };
 
 using GameTick = void (*)(void* context);

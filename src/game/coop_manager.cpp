@@ -60,6 +60,7 @@ void CoopManager::shutdown() {
         engine_.setLocalAiEnabled(true);
     }
     appliedRules_.reset();
+    roster_ = {};
     connected_ = false;
     generation_ = 0;
     waitingForLoad_ = campaignTransition_ = reload_ = sawUnload_ = false;
@@ -80,6 +81,12 @@ void CoopManager::reconcilePlayers() {
         auto& remote = remotes_[id];
         const auto& slot = view_.lobby.slots[id];
         const auto incarnation = slot.occupied ? slot.incarnation : 0;
+        if (auto& [known, name] = roster_[id]; known != incarnation && local_.loaded) {
+            if (known) engine_.showHudMessage(name + " left");
+            if (incarnation) engine_.showHudMessage(slot.identity.name + " joined");
+            known = incarnation;
+            name = slot.identity.name;
+        }
         if (remote.incarnation != incarnation) {
             forgetRemote(id, wasLoaded_ && local_.loaded);
             remote.incarnation = incarnation;
@@ -170,7 +177,9 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
         sawUnload_ |= !local_.loaded || local_.loading;
         if (sameLevel && !local_.loading && (sawUnload_ || local_.levelInstance != requestedFromInstance_)) {
             reload_ = waitingForLoad_ = false;
-        } else if (now_ >= nextLoad_ && !local_.loading) {
+        } else if (now_ >= nextLoad_ && local_.loaded && !local_.loading) {
+            // Retry only from inside a mission: a warp passes through the briefing,
+            // and re-requesting after the player leaves it would reload forever.
             waitingForLoad_ = false;
         }
     }
@@ -229,7 +238,7 @@ void CoopManager::applyEvent(const net::SessionEvent& event) {
                 if (payload.victimId == view_.localId && !payload.died && payload.damage == 0 &&
                     payload.respawnSector >= 0) {
                     engine_.respawnLocal({payload.respawn, payload.respawnSector});
-                } else {
+                } else if (payload.victimId == view_.localId) {
                     engine_.applyPlayerCombat(payload);
                 }
             }
