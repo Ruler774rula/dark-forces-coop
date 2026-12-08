@@ -1,0 +1,124 @@
+#pragma once
+
+#include "common/thread_queue.h"
+#include "net/udp_transport.h"
+
+#include <thread>
+
+namespace df::net {
+enum class SessionMode { idle, browsing, hosting, joining, client, closing };
+
+struct DiscoveredGame {
+    Endpoint endpoint;
+    DiscoveryPong info;
+    std::uint16_t pingMs{};
+    std::uint64_t lastSeen{};
+};
+struct SessionChatLine {
+    std::string name, text;
+    Color color;
+};
+struct SessionView {
+    SessionMode mode{SessionMode::idle};
+    std::uint8_t localId{kNoPlayer};
+    LobbyState lobby;
+    LevelChange level;
+    std::vector<DiscoveredGame> games;
+    TransportStats traffic;
+    std::deque<SessionChatLine> chat;
+    std::string status;
+    std::uint64_t epoch{};
+    [[nodiscard]] bool connected() const {
+        return mode == SessionMode::hosting || mode == SessionMode::client;
+    }
+};
+struct SessionEvent {
+    std::uint32_t generation{};
+    std::uint64_t receivedAt{};
+    Message message;
+    std::uint64_t epoch{};
+};
+
+std::uint64_t monotonicMilliseconds();
+
+// Configure and start/stop the session from one owner thread. Once the worker
+// starts, only it may call tick. Producers may enqueue commands from any thread.
+class CoopSession {
+public:
+    explicit CoopSession(std::unique_ptr<IDatagramSocket> game = makeUdpSocket(),
+                         std::unique_ptr<IDatagramSocket> discovery = makeUdpSocket());
+    ~CoopSession();
+    CoopSession(const CoopSession&) = delete;
+    CoopSession& operator=(const CoopSession&) = delete;
+
+    bool host(std::uint16_t port, Identity identity, Rules rules = {},
+              std::uint8_t level = 0, std::uint8_t difficulty = 1);
+    bool join(Endpoint host, Identity identity);
+    bool discover();
+    bool startWorker();
+    void stop();
+    void tick(std::uint64_t nowMs);
+    void poll(std::uint64_t nowMs) { tick(nowMs); }
+
+    bool send(Message message);
+    bool send(Message message, std::uint64_t epoch, std::uint32_t generation);
+    bool kick(std::uint8_t id, std::string reason = "Removed by host");
+    bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1);
+    bool disconnect(std::string reason = "Left session");
+    [[nodiscard]] SessionView view() const;
+    std::deque<SessionEvent> drainEvents();
+    std::pair<SessionView, std::deque<SessionEvent>> collect();
+
+private:
+    struct Member {
+        Endpoint endpoint{};
+        std::uint64_t lastSeen{}, lastPingTime{};
+        std::uint32_t pingNonce{};
+    };
+    struct KickCommand { std::uint8_t id; std::string reason; };
+    struct SendCommand { Message message; std::uint64_t epoch; std::uint32_t generation; };
+    using Command = std::variant<SendCommand, KickCommand>;
+
+    void publish();
+    void emit(const Message& message);
+    void logStatus(std::string status);
+    void reset();
+    void finishClient(std::string reason);
+    void sendTo(Endpoint endpoint, const Message& message);
+    void broadcast(const Message& message, std::uint8_t exclude = kNoPlayer);
+    void updateLobby();
+    void handle(ReceivedPacket packet);
+    void handleHost(Endpoint endpoint, Packet packet);
+    void handleClient(Packet packet);
+    void handleLocal(Message message);
+    void admit(Endpoint endpoint, const JoinRequest& request);
+    void remove(std::uint8_t id, std::string reason, bool sendKick);
+    void applyLevel(LevelChange level);
+    void applyPlayer(const PlayerState& state);
+    void dispatch(Message message, std::uint8_t sender, bool hostSide);
+    void discoveryTick();
+    void timers();
+    std::uint8_t idFor(Endpoint endpoint) const;
+    std::uint8_t playerCount() const;
+
+    UdpTransport transport_;
+    std::unique_ptr<IDatagramSocket> discovery_;
+    bool discoveryOpen_{};
+    std::jthread worker_;
+    ThreadQueue<Command> commands_;
+    ThreadQueue<SessionEvent> events_{8192};
+    std::vector<SessionEvent> pendingEvents_;
+    mutable std::mutex viewMutex_;
+    SessionView state_, published_;
+    std::array<std::optional<Member>, kMaxPlayers> members_{};
+    std::array<std::optional<std::uint32_t>, kMaxPlayers> playerSeqs_{};
+    std::optional<std::uint32_t> enemySeq_;
+    std::vector<ItemKeyGoalEvent> persistentItems_;
+    Endpoint server_{};
+    Identity identity_;
+    std::uint16_t gamePort_{};
+    std::uint32_t joinNonce_{}, nextNonce_{}, discoveryNonce_{}, nextIncarnation_{};
+    std::uint64_t now_{}, startedAt_{}, lastDiscovery_{}, nextLobby_{}, closingAt_{};
+    bool firstTick_{true}, joinSent_{};
+};
+} // namespace df::net

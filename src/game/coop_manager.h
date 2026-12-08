@@ -1,0 +1,59 @@
+#pragma once
+
+#include "game/engine_interface.h"
+#include "game/interpolation.h"
+#include "net/session.h"
+
+#include <map>
+
+namespace df::game {
+class CoopManager {
+public:
+    CoopManager(net::CoopSession& session, IEngineBridge& engine);
+    void tick(std::uint64_t nowMs);
+    void shutdown();
+    [[nodiscard]] LocalPlayerSnapshot local() const;
+
+private:
+    struct Remote {
+        SnapshotInterpolator snapshots{};
+        EntityHandle handle{};
+        std::uint32_t incarnation{};
+    };
+    struct EnemyTrack {
+        SnapshotInterpolator snapshots{60, 0};
+        EnemyState state;
+        std::uint64_t seenAt{};
+    };
+
+    void clearWorld(bool handlesValid);
+    void levelChanged(const net::LevelChange& level);
+    void reconcilePlayers();
+    void handleEvent(const net::SessionEvent& event);
+    void applyEvent(const net::SessionEvent& event);
+    void publishCaptured();
+    void updateVisuals();
+    void publishSnapshots();
+    void updateRespawns();
+    bool submit(net::Message message);
+    bool updateLevel(bool hosting, bool worldReplaced);
+    void updateEnemyTracks(const net::EnemySnapshot& batch, std::uint64_t receivedAt);
+    void forgetRemote(std::size_t id, bool handlesValid);
+
+    net::CoopSession& session_;
+    IEngineBridge& engine_;
+    net::SessionView view_;
+    LocalPlayerSnapshot local_;
+    std::array<Remote, net::kMaxPlayers> remotes_{};
+    std::map<std::uint32_t, EnemyTrack> enemies_;
+    std::array<std::optional<std::uint64_t>, net::kMaxPlayers> respawnAt_{};
+    std::array<bool, net::kMaxPlayers> respawnIssued_{};
+    std::deque<net::SessionEvent> deferred_;
+    mutable std::mutex localMutex_;
+    LocalPlayerSnapshot publishedLocal_;
+    std::optional<net::Rules> appliedRules_;
+    std::uint64_t now_{}, nextPlayer_{}, nextWorld_{}, nextLoad_{}, lastLevelInstance_{}, requestedFromInstance_{};
+    std::uint32_t generation_{}, playerSeq_{}, enemySeq_{};
+    bool ready_{}, wasLoaded_{}, connected_{}, campaignTransition_{}, reload_{}, waitingForLoad_{}, sawUnload_{};
+};
+} // namespace df::game

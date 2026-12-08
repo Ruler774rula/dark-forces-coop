@@ -1,0 +1,114 @@
+#include "common/logger.h"
+#include "game/coop_manager.h"
+#include "ui/overlay.h"
+
+#include <windows.h>
+#include <MinHook.h>
+
+#include <filesystem>
+#include <mutex>
+
+namespace {
+HMODULE dllModule{};
+SRWLOCK lifecycleLock = SRWLOCK_INIT;
+
+std::filesystem::path moduleDirectory() {
+    wchar_t file[32768]{};
+    const auto length = GetModuleFileNameW(dllModule, file, static_cast<DWORD>(std::size(file)));
+    if (!length || length == std::size(file)) return std::filesystem::current_path();
+    return std::filesystem::path(file).parent_path();
+}
+
+struct Runtime {
+    explicit Runtime(const std::filesystem::path& directory)
+        : bridge(df::game::makeEngineBridge(&gameFrame, this)), manager(session, *bridge),
+          overlay(session, manager, *bridge, directory / L"df_coop.ini") {}
+
+    static void gameFrame(void* context) {
+        auto& self = *static_cast<Runtime*>(context);
+        std::scoped_lock lock(self.gameMutex);
+        if (self.stopRequested) {
+            if (self.gameActive) {
+                self.manager.shutdown();
+                self.bridge->uninstallHooks();
+            }
+            self.gameActive = false;
+            return;
+        }
+        self.gameActive = true;
+        self.manager.tick(df::net::monotonicMilliseconds());
+    }
+
+    df::net::CoopSession session;
+    std::unique_ptr<df::game::IEngineBridge> bridge;
+    df::game::CoopManager manager;
+    df::ui::Overlay overlay;
+    std::mutex gameMutex;
+    bool gameActive{}, stopRequested{};
+    bool initialized{}, stopped{};
+};
+
+Runtime* runtime{};
+
+struct LifecycleGuard {
+    LifecycleGuard() { AcquireSRWLockExclusive(&lifecycleLock); }
+    ~LifecycleGuard() { ReleaseSRWLockExclusive(&lifecycleLock); }
+};
+} // namespace
+
+extern "C" __declspec(dllexport) BOOL WINAPI DfCoopInitialize() {
+    LifecycleGuard guard;
+    if (runtime) return runtime->initialized && !runtime->stopped;
+    try {
+        HMODULE pinned{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(dllModule), &pinned)) return FALSE;
+        const auto directory = moduleDirectory();
+        df::Logger::instance().open(directory / L"df_coop.log");
+        runtime = new Runtime(directory);
+        const auto status = MH_Initialize();
+        if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
+            df::Logger::instance().write(df::LogLevel::error, "MinHook initialization failed");
+            return FALSE;
+        }
+        runtime->bridge->installHooks();
+        if (!runtime->overlay.install()) {
+            runtime->bridge->uninstallHooks();
+            df::Logger::instance().write(df::LogLevel::error, "D3D11 overlay setup failed");
+            return FALSE;
+        }
+        if (runtime->session.discover()) runtime->session.startWorker();
+        runtime->initialized = true;
+        return TRUE;
+    } catch (const std::exception& error) {
+        if (runtime) {
+            runtime->overlay.shutdown();
+            runtime->bridge->uninstallHooks();
+            runtime->session.stop();
+        }
+        df::Logger::instance().write(df::LogLevel::error, error.what());
+        return FALSE;
+    }
+}
+
+extern "C" __declspec(dllexport) void WINAPI DfCoopShutdown() {
+    LifecycleGuard guard;
+    if (!runtime || !runtime->initialized || runtime->stopped) return;
+    runtime->overlay.shutdown();
+    bool engineNeedsMainThread{};
+    {
+        std::scoped_lock lock(runtime->gameMutex);
+        runtime->stopRequested = true;
+        engineNeedsMainThread = runtime->gameActive;
+    }
+    if (!engineNeedsMainThread) runtime->bridge->uninstallHooks();
+    runtime->session.stop();
+    runtime->stopped = true;
+}
+
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) dllModule = module;
+    // The pinned module is detached only at process exit. Do not join workers,
+    // undo hooks, or call graphics APIs during loader-lock teardown.
+    return TRUE;
+}

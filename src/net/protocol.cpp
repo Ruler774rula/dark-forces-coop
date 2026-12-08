@@ -1,0 +1,264 @@
+#include "net/protocol.h"
+
+#include <bit>
+#include <concepts>
+#include <type_traits>
+
+namespace df::net {
+namespace {
+constexpr std::uint32_t kMagic = 0x504f4344; // DCOP
+constexpr std::uint8_t kLastLevel = static_cast<std::uint8_t>(kLevelNames.size() - 1);
+
+template<bool Reading>
+class Archive {
+public:
+    explicit Archive(std::span<const std::uint8_t> in = {}) : in_(in) {}
+
+    template<std::integral T> requires (!std::same_as<T, bool>)
+    void value(T& v) {
+        using U = std::make_unsigned_t<T>;
+        if constexpr (Reading) {
+            if (in_.size() < sizeof(T)) {
+                ok = false;
+                return;
+            }
+            std::uint64_t raw{};
+            for (std::size_t i = 0; i < sizeof(T); ++i) {
+                raw |= std::uint64_t(in_[i]) << (8 * i);
+            }
+            v = std::bit_cast<T>(static_cast<U>(raw));
+            in_ = in_.subspan(sizeof(T));
+        } else {
+            const auto raw = static_cast<std::uint64_t>(static_cast<U>(v));
+            for (std::size_t i = 0; i < sizeof(T); ++i) {
+                out.push_back(static_cast<std::uint8_t>(raw >> (8 * i)));
+            }
+        }
+    }
+
+    void value(bool& v) {
+        std::uint8_t raw = v;
+        value(raw);
+        ok &= raw <= 1;
+        v = raw == 1;
+    }
+
+    template<class T> requires std::is_enum_v<T>
+    void value(T& v) {
+        auto raw = static_cast<std::underlying_type_t<T>>(v);
+        value(raw);
+        v = static_cast<T>(raw);
+    }
+
+    template<class T, std::size_t N>
+    void value(std::array<T, N>& a) {
+        for (auto& entry : a) value(entry);
+    }
+
+    void value(Vec3& v) { (*this)(v.x, v.y, v.z); }
+    void value(Identity& v) {
+        string(v.name, kMaxName);
+        value(v.sprite);
+        value(v.color);
+        ok &= !v.name.empty() && v.sprite < kSprites.size();
+    }
+    void value(Rules& v) {
+        (*this)(v.maxPlayers, v.friendlyFire, v.doomRespawn, v.weaponStay, v.sharedKeys, v.respawnDelaySec);
+        ok &= v.maxPlayers >= 2 && v.maxPlayers <= kMaxPlayers && v.respawnDelaySec <= 60;
+    }
+    void value(Slot& v) {
+        value(v.occupied);
+        if (v.occupied) (*this)(v.ready, v.alive, v.identity, v.incarnation, v.health, v.shields, v.pingMs);
+    }
+    void value(ElevatorState& v) { (*this)(v.id, v.height, v.state); }
+    void value(EnemyState& v) { (*this)(v.enemyNetId, v.pos, v.yaw, v.sectorId, v.animState, v.frame, v.hp, v.flags); }
+
+    template<class... Ts>
+    void operator()(Ts&... values) { (value(values), ...); }
+
+    template<class T>
+    void list(std::vector<T>& entries, std::size_t limit) {
+        if (entries.size() > limit) {
+            ok = false;
+            return;
+        }
+        auto count = static_cast<std::uint8_t>(entries.size());
+        value(count);
+        if (!ok || count > limit) {
+            ok = false;
+            return;
+        }
+        if constexpr (Reading) entries.resize(count);
+        for (auto& entry : entries) value(entry);
+    }
+
+    void string(std::string& str, std::size_t limit) {
+        if (str.size() > limit) {
+            ok = false;
+            return;
+        }
+        auto length = static_cast<std::uint8_t>(str.size());
+        value(length);
+        if (length > limit || (Reading && in_.size() < length)) {
+            ok = false;
+            return;
+        }
+        if constexpr (Reading) {
+            if (length) str.assign(reinterpret_cast<const char*>(in_.data()), length);
+            else str.clear();
+            in_ = in_.subspan(length);
+        } else {
+            out.insert(out.end(), str.begin(), str.end());
+        }
+        ok &= validUtf8(str);
+    }
+
+    void player(std::uint8_t& id, bool allowNone = false) {
+        value(id);
+        ok &= id < kMaxPlayers || (allowNone && id == kNoPlayer);
+    }
+
+    [[nodiscard]] bool finished() const { return in_.empty(); }
+
+    bool ok{true};
+    std::vector<std::uint8_t> out;
+private:
+    std::span<const std::uint8_t> in_;
+};
+
+template<bool R, class T>
+void fields(Archive<R>& a, T& m) {
+    if constexpr (std::same_as<T, DiscoveryPing> || std::same_as<T, Ping> || std::same_as<T, Pong>) {
+        a(m.nonce);
+    } else if constexpr (std::same_as<T, DiscoveryPong>) {
+        a(m.nonce, m.protocolVersion, m.gamePort, m.levelIndex, m.playerCount, m.maxPlayers);
+        a.string(m.serverName, kMaxName);
+        a.string(m.levelName, 48);
+        a.ok &= m.gamePort != 0 && m.levelIndex <= kLastLevel && m.maxPlayers >= 2 &&
+            m.maxPlayers <= kMaxPlayers && m.playerCount <= m.maxPlayers;
+    } else if constexpr (std::same_as<T, JoinRequest>) {
+        a(m.nonce, m.identity);
+    } else if constexpr (std::same_as<T, JoinAccept>) {
+        a(m.nonce);
+        a.player(m.playerId);
+        a.ok &= m.playerId != kHostId;
+    } else if constexpr (std::same_as<T, JoinReject>) {
+        a(m.nonce);
+        a.string(m.reason, kMaxChat);
+    } else if constexpr (std::same_as<T, Disconnect> || std::same_as<T, Kick>) {
+        a.string(m.reason, kMaxChat);
+    } else if constexpr (std::same_as<T, LobbyState>) {
+        a(m.rules, m.slots);
+    } else if constexpr (std::same_as<T, LevelChange>) {
+        a(m.levelIndex, m.difficulty, m.sessionGeneration);
+        a.string(m.levelName, 48);
+        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && m.sessionGeneration != 0;
+    } else if constexpr (std::same_as<T, PlayerState>) {
+        a.player(m.playerId);
+        a(m.seq, m.timestampMs, m.incarnation, m.pos, m.vel, m.yaw, m.pitch, m.sectorId, m.weaponId,
+          m.animState, m.health, m.shields, m.flags);
+        a.ok &= m.yaw < 16384 && m.pitch < 16384;
+    } else if constexpr (std::same_as<T, WorldInfEvent>) {
+        a.player(m.senderId);
+        a(m.eventType, m.sectorId, m.wallId, m.targetId, m.msgType, m.param);
+    } else if constexpr (std::same_as<T, ElevatorSync>) {
+        a.list(m.elevators, kMaxElevators);
+    } else if constexpr (std::same_as<T, ItemKeyGoalEvent>) {
+        a.player(m.senderId);
+        a(m.kind, m.id, m.sectorId, m.objIndex);
+        a.ok &= static_cast<unsigned>(m.kind) <= static_cast<unsigned>(ItemKind::Weapon);
+    } else if constexpr (std::same_as<T, EnemySnapshot>) {
+        a(m.seq, m.timestampMs);
+        a.list(m.enemies, kMaxEnemies);
+        for (const auto& enemy : m.enemies) a.ok &= enemy.yaw < 16384;
+    } else if constexpr (std::same_as<T, EnemyDamageEvent>) {
+        a.player(m.attackerId);
+        a(m.enemyNetId, m.damage, m.weaponId, m.hit, m.killed);
+    } else if constexpr (std::same_as<T, ProjectileSpawnEvent>) {
+        a.player(m.ownerId);
+        a(m.projType, m.pos, m.dir, m.speed, m.damage);
+    } else if constexpr (std::same_as<T, ExplosionEvent>) {
+        a.player(m.ownerId);
+        a(m.expType, m.pos, m.sectorId);
+    } else if constexpr (std::same_as<T, PlayerCombatEvent>) {
+        a.player(m.victimId);
+        a.player(m.attackerId, true);
+        a(m.damage, m.died, m.respawn, m.respawnSector);
+    } else if constexpr (std::same_as<T, ChatMessage>) {
+        a.player(m.senderId);
+        a.string(m.text, kMaxChat);
+        a.ok &= !m.text.empty();
+    } else if constexpr (std::same_as<T, ReadyState>) {
+        a(m.ready);
+    }
+}
+
+template<std::size_t... I>
+bool decodeMessage(Archive<true>& archive, std::uint8_t kind, Message& message, std::index_sequence<I...>) {
+    return ((kind == I && (fields(archive, message.emplace<I>()), true)) || ...);
+}
+} // namespace
+
+bool validUtf8(std::string_view text) {
+    std::uint32_t cp{}, minimum{};
+    unsigned remaining{};
+    for (const unsigned char byte : text) {
+        if (remaining) {
+            if ((byte & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (byte & 0x3f);
+            if (--remaining == 0 &&
+                (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))) return false;
+        } else if (byte < 0x80) {
+            if (byte < 0x20 || byte == 0x7f) return false;
+        } else if (byte >= 0xc2 && byte <= 0xdf) {
+            cp = byte & 0x1f;
+            minimum = 0x80;
+            remaining = 1;
+        } else if (byte >= 0xe0 && byte <= 0xef) {
+            cp = byte & 0x0f;
+            minimum = 0x800;
+            remaining = 2;
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+            cp = byte & 0x07;
+            minimum = 0x10000;
+            remaining = 3;
+        } else {
+            return false;
+        }
+    }
+    return remaining == 0;
+}
+
+std::vector<std::uint8_t> encode(const Packet& packet) {
+    Archive<false> archive;
+    auto magic = kMagic;
+    auto version = kProtocolVersion;
+    auto kind = static_cast<std::uint8_t>(packet.message.index());
+    auto generation = packet.generation;
+    archive(magic, version, kind, generation);
+    std::visit([&](auto copy) { fields(archive, copy); }, packet.message);
+    if (!archive.ok || archive.out.size() > kMaxPacket) return {};
+    return std::move(archive.out);
+}
+
+std::optional<Packet> decode(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() > kMaxPacket) return std::nullopt;
+    Archive<true> archive(bytes);
+    std::uint32_t magic{};
+    std::uint16_t version{};
+    std::uint8_t kind{};
+    Packet packet;
+    archive(magic, version, kind, packet.generation);
+    if (!archive.ok || magic != kMagic || version != kProtocolVersion ||
+        !decodeMessage(archive, kind, packet.message, std::make_index_sequence<std::variant_size_v<Message>>{}) ||
+        !archive.ok || !archive.finished()) return std::nullopt;
+    return packet;
+}
+
+bool reliable(const Message& message) {
+    return !std::holds_alternative<DiscoveryPing>(message) && !std::holds_alternative<DiscoveryPong>(message) &&
+        !std::holds_alternative<Ping>(message) && !std::holds_alternative<Pong>(message) &&
+        !std::holds_alternative<PlayerState>(message) && !std::holds_alternative<EnemySnapshot>(message) &&
+        !std::holds_alternative<ElevatorSync>(message);
+}
+} // namespace df::net

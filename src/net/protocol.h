@@ -1,0 +1,141 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace df::net {
+inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
+inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
+inline constexpr std::uint16_t kProtocolVersion = 1, kGamePort = 27015, kDiscoveryPort = 27016;
+inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
+
+inline constexpr std::array kSprites{
+    "COMMANDO.WAX", "CRIX.WAX", "BOBAFETT.WAX", "STORMFIN.WAX",
+    "OFFCFIN.WAX", "REEYEES.WAX", "BOSSK.WAX", "GAMGUARD.WAX"
+};
+inline constexpr std::array kLevelNames{
+    "Secret Base", "Talay: Tak Base", "Anoat City", "Research Facility",
+    "Gromas Mines", "Detention Center", "Ramsees Hed", "Robotics Facility",
+    "Nar Shaddaa", "Jabba's Ship", "Imperial City", "Fuel Station",
+    "Executor", "Arc Hammer"
+};
+
+using Fixed = std::int32_t;
+using Angle = std::uint16_t;
+using Color = std::array<std::uint8_t, 3>;
+struct Vec3 { Fixed x{}, y{}, z{}; };
+enum PlayerFlags : std::uint8_t { Alive = 1, Firing = 2, InLevel = 4 };
+
+struct Rules {
+    std::uint8_t maxPlayers{8};
+    bool friendlyFire{}, doomRespawn{true}, weaponStay{true}, sharedKeys{true};
+    std::uint8_t respawnDelaySec{3};
+    bool operator==(const Rules&) const = default;
+};
+struct Identity {
+    std::string name{"Player"};
+    std::uint8_t sprite{};
+    Color color{79, 212, 226};
+};
+struct DiscoveryPing { std::uint32_t nonce{}; };
+struct DiscoveryPong {
+    std::uint32_t nonce{};
+    std::uint16_t protocolVersion{kProtocolVersion}, gamePort{kGamePort};
+    std::uint8_t levelIndex{}, playerCount{}, maxPlayers{8};
+    std::string serverName, levelName;
+};
+struct JoinRequest { std::uint32_t nonce{}; Identity identity; };
+struct JoinAccept { std::uint32_t nonce{}; std::uint8_t playerId{}; };
+struct JoinReject { std::uint32_t nonce{}; std::string reason; };
+struct Disconnect { std::string reason; };
+struct Kick { std::string reason; };
+struct Ping { std::uint32_t nonce{}; };
+struct Pong { std::uint32_t nonce{}; };
+struct Slot {
+    bool occupied{}, ready{}, alive{};
+    Identity identity;
+    std::uint32_t incarnation{};
+    std::uint16_t health{100}, shields{}, pingMs{};
+};
+struct LobbyState { Rules rules; std::array<Slot, kMaxPlayers> slots; };
+struct LevelChange {
+    std::uint8_t levelIndex{}, difficulty{};
+    std::uint32_t sessionGeneration{};
+    std::string levelName;
+};
+struct PlayerState {
+    std::uint8_t playerId{}, flags{Alive}, weaponId{}, animState{};
+    std::uint32_t seq{}, timestampMs{}, incarnation{};
+    Vec3 pos{}, vel{};
+    Angle yaw{}, pitch{};
+    std::int32_t sectorId{-1};
+    std::uint16_t health{100}, shields{};
+};
+struct WorldInfEvent {
+    std::uint8_t senderId{}, eventType{};
+    std::int32_t sectorId{}, wallId{}, targetId{}, msgType{}, param{};
+};
+struct ElevatorState { std::int32_t id{}; Fixed height{}; std::uint8_t state{}; };
+struct ElevatorSync { std::vector<ElevatorState> elevators; };
+enum class ItemKind : std::uint8_t { Key, Goal, Item, Weapon };
+struct ItemKeyGoalEvent {
+    std::uint8_t senderId{};
+    ItemKind kind{};
+    std::int32_t id{}, sectorId{}, objIndex{};
+};
+struct EnemyState {
+    std::uint32_t enemyNetId{};
+    Vec3 pos{};
+    Angle yaw{};
+    std::int32_t sectorId{-1};
+    std::uint8_t animState{}, frame{};
+    std::uint16_t hp{};
+    std::uint8_t flags{};
+};
+struct EnemySnapshot { std::uint32_t seq{}, timestampMs{}; std::vector<EnemyState> enemies; };
+struct EnemyDamageEvent {
+    std::uint8_t attackerId{}, weaponId{};
+    std::uint32_t enemyNetId{};
+    std::uint16_t damage{};
+    Vec3 hit{};
+    bool killed{};
+};
+struct ProjectileSpawnEvent {
+    std::uint8_t ownerId{}, projType{};
+    Vec3 pos{}, dir{};
+    Fixed speed{};
+    std::uint16_t damage{};
+};
+struct ExplosionEvent { std::uint8_t ownerId{}, expType{}; Vec3 pos{}; std::int32_t sectorId{}; };
+struct PlayerCombatEvent {
+    std::uint8_t victimId{}, attackerId{kNoPlayer};
+    std::uint16_t damage{};
+    bool died{};
+    Vec3 respawn{};
+    std::int32_t respawnSector{-1};
+};
+struct ChatMessage { std::uint8_t senderId{}; std::string text; };
+struct ReadyState { bool ready{}; };
+
+using Message = std::variant<DiscoveryPing, DiscoveryPong, JoinRequest, JoinAccept, JoinReject,
+    Disconnect, Kick, Ping, Pong, LobbyState, LevelChange, PlayerState, WorldInfEvent,
+    ElevatorSync, ItemKeyGoalEvent, EnemySnapshot, EnemyDamageEvent, ProjectileSpawnEvent,
+    ExplosionEvent, PlayerCombatEvent, ChatMessage, ReadyState>;
+struct Packet {
+    std::uint32_t generation{};
+    Message message;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode(const Packet& packet);
+[[nodiscard]] std::optional<Packet> decode(std::span<const std::uint8_t> bytes);
+[[nodiscard]] bool reliable(const Message& message);
+[[nodiscard]] bool validUtf8(std::string_view text);
+[[nodiscard]] constexpr bool newer(std::uint32_t a, std::uint32_t b) {
+    return a != b && (a - b) < 0x80000000u;
+}
+} // namespace df::net
