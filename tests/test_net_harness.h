@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <thread>
@@ -18,8 +19,11 @@
 
 namespace dftest {
 
+inline constexpr std::uint32_t kLoopbackIp = 0x7f000001u;
+
 struct Bus {
     struct Held {
+        std::uint32_t fromIp{kLoopbackIp};
         std::uint16_t from{};
         df::net::Endpoint to{};
         std::vector<std::uint8_t> bytes;
@@ -49,10 +53,11 @@ struct Bus {
         }
     }
 
-    void enqueue(std::uint16_t from, df::net::Endpoint to, const std::vector<std::uint8_t>& bytes) {
+    void enqueue(std::uint16_t from, df::net::Endpoint to, const std::vector<std::uint8_t>& bytes,
+                 std::uint32_t fromIp = kLoopbackIp) {
         const auto entry = queues.find(to.port);
         if (entry == queues.end()) return;
-        entry->second.push_back({{0x7f000001u, from}, bytes});
+        entry->second.push_back({{fromIp, from}, bytes});
     }
 
     static bool transportFrame(const std::vector<std::uint8_t>& bytes) {
@@ -65,7 +70,7 @@ struct Bus {
             if (entry->framesLeft > 0) --entry->framesLeft;
             if (entry->framesLeft == 0) {
                 for (unsigned copy = 0; copy < entry->copies; ++copy) {
-                    enqueue(entry->from, entry->to, entry->bytes);
+                    enqueue(entry->from, entry->to, entry->bytes, entry->fromIp);
                 }
                 entry = held.erase(entry);
             } else {
@@ -79,25 +84,26 @@ struct Bus {
             auto entry = std::move(held.front());
             held.pop_front();
             for (unsigned copy = 0; copy < entry.copies; ++copy) {
-                enqueue(entry.from, entry.to, entry.bytes);
+                enqueue(entry.from, entry.to, entry.bytes, entry.fromIp);
             }
         }
     }
 
-    void send(std::uint16_t from, df::net::Endpoint to, const std::vector<std::uint8_t>& bytes) {
+    void send(std::uint16_t from, df::net::Endpoint to, const std::vector<std::uint8_t>& bytes,
+              std::uint32_t fromIp = kLoopbackIp) {
         if (!transportFrame(bytes) || bytes[4] != 1) { // 1 = reliable frame
             if (transportFrame(bytes) && bytes[4] == 0 && policy.dropDatagrams) return; // lost datagram
-            enqueue(from, to, bytes);
+            enqueue(from, to, bytes, fromIp);
             return;
         }
         const auto index = ++reliableFrames;
         if (policy.dropEvery && index % policy.dropEvery == 0) return; // lost in flight
         const bool duplicate = policy.duplicateEvery && index % policy.duplicateEvery == 0;
         if (policy.reorderEvery && index % policy.reorderEvery == 0) {
-            held.push_back({from, to, bytes, duplicate ? 2u : 1u, policy.reorderFrames});
+            held.push_back({fromIp, from, to, bytes, duplicate ? 2u : 1u, policy.reorderFrames});
         } else {
-            enqueue(from, to, bytes);
-            if (duplicate) enqueue(from, to, bytes);
+            enqueue(from, to, bytes, fromIp);
+            if (duplicate) enqueue(from, to, bytes, fromIp);
         }
         ageHeld();
     }
@@ -122,7 +128,7 @@ public:
     }
 
     bool send(df::net::Endpoint to, std::span<const std::uint8_t> bytes) override {
-        bus_.send(port_, to, {bytes.begin(), bytes.end()});
+        bus_.send(port_, to, {bytes.begin(), bytes.end()}, sourceIp(to));
         return true;
     }
 
@@ -135,6 +141,12 @@ public:
     }
 
     [[nodiscard]] std::uint16_t port() const { return port_; }
+
+    // Which source address the bus reports for this socket's datagrams. Default
+    // is loopback; a test can advertise a LAN alias per destination.
+    std::function<std::uint32_t(df::net::Endpoint)> sourceIp = [](df::net::Endpoint) {
+        return kLoopbackIp;
+    };
 
 private:
     Bus& bus_;

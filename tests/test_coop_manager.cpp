@@ -60,6 +60,22 @@ struct Rig {
         hostManager = std::make_unique<CoopManager>(*host->session, hostEngine);
     }
 
+    // Marks every guest ready and lets the host flip the lobby into the match.
+    void startMatch() {
+        for (auto& client : clients) client->session->setLobbyReady(true);
+        drive(400);
+        host->session->startMatch(false); // must be accepted: everyone is ready
+        drive(900);
+    }
+
+    // A client that joined while the session was already in a match has to ask
+    // for entry (drop-in) before its coordinator touches the level.
+    void joinLate(std::size_t index) {
+        drive(400);
+        clients.at(index)->session->joinMatch();
+        drive(900);
+    }
+
     MockEngine& addClient(Identity clientIdentity, Fixed x, Angle yaw = 0) {
         clients.push_back(dftest::makeNode(sim.bus));
         auto engine = std::make_unique<MockEngine>();
@@ -106,6 +122,12 @@ TEST("host and clients reach readiness and sync remote players") {
     auto& c1 = rig.addClient(identity("C1"), 10 * one, 100);
     auto& c2 = rig.addClient(identity("C2"), 20 * one, 200);
     rig.drive(1300);
+    // Nothing may be loaded while the session is still in the lobby.
+    CHECK_FALSE(rig.host->session->view().lobby.inMatch);
+    CHECK_EQ(rig.hostEngine.loads, 0u);
+    for (const auto& engine : rig.clientEngines) CHECK_EQ(engine->loads, 0u);
+    rig.startMatch();
+    REQUIRE(rig.host->session->view().lobby.inMatch);
 
     CHECK_EQ(occupiedSlots(rig.host->session->view().lobby), std::uint8_t{3});
     CHECK(rig.host->session->view().lobby.slots[rig.clientId(0)].ready);
@@ -114,7 +136,7 @@ TEST("host and clients reach readiness and sync remote players") {
     CHECK_EQ(rig.hostManager->local().levelIndex, 0);
 
     CHECK(rig.hostEngine.aiEnabled);
-    CHECK_EQ(rig.hostEngine.loads, 0u);
+    CHECK_EQ(rig.hostEngine.loads, 1u); // the start-match transition reloads
     CHECK_EQ(rig.hostEngine.spawns, 2u);
     CHECK_GT(rig.hostEngine.updates, 0u);
     CHECK_EQ(rig.hostEngine.live.size(), std::size_t{2});
@@ -172,6 +194,7 @@ TEST("eight players each see the other seven") {
                       static_cast<Angle>(i * 100));
     }
     rig.drive(2500);
+    rig.startMatch();
 
     CHECK_EQ(occupiedSlots(rig.host->session->view().lobby), std::uint8_t{8});
     CHECK_EQ(rig.hostEngine.spawns, 7u);
@@ -206,6 +229,7 @@ TEST("leaving players are despawned and their handles never go stale") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
     REQUIRE_EQ(rig.hostEngine.live.size(), std::size_t{2});
 
     const auto victimId = rig.clientId(1);
@@ -237,13 +261,14 @@ TEST("level changes reload every engine and rebuild remote handles") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
     REQUIRE_EQ(rig.hostEngine.live.size(), std::size_t{2});
 
     REQUIRE(rig.host->session->changeLevel(3, 2));
     rig.drive(1800);
 
-    CHECK_EQ(rig.host->session->view().level.sessionGeneration, 2u);
-    CHECK_EQ(rig.hostEngine.loads, 1u);
+    CHECK_EQ(rig.host->session->view().level.sessionGeneration, 3u);
+    CHECK_EQ(rig.hostEngine.loads, 2u); // start-match plus the level change
     CHECK_EQ(rig.hostEngine.spawns, 4u);   // two before, two after the reload
     CHECK_EQ(rig.hostEngine.despawns, 2u);
     CHECK_EQ(rig.hostEngine.live.size(), std::size_t{2});
@@ -284,6 +309,7 @@ TEST("client INF events are applied once on the host and every peer") {
     rig.addClient(identity("C2"), 20 * one);
     rig.addClient(identity("C3"), 30 * one);
     rig.drive(1500);
+    rig.startMatch();
 
     rig.clientEngines[0]->captured.push_back(InfEvent{0, 7, 5, 2, 3, 7, 9});
     rig.drive(700);
@@ -312,6 +338,7 @@ TEST("elevator heights flow from the host to every client") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.hostEngine.elevatorSamples = {{1, 0x10000, 3}, {2, -0x20000, 1}};
     rig.drive(400);
@@ -334,6 +361,7 @@ TEST("shared keys and goals reach peers and late joiners exactly once") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.clientEngines[0]->captured.push_back(ItemKeyGoalEvent{0, ItemKind::Key, 0x18, 3, 9});
     rig.clientEngines[0]->captured.push_back(ItemKeyGoalEvent{0, ItemKind::Goal, 4, 0, 0});
@@ -359,7 +387,7 @@ TEST("shared keys and goals reach peers and late joiners exactly once") {
 
     // A late joiner receives the persistent progression from the host.
     auto& late = rig.addClient(identity("Late"), 30 * one);
-    rig.drive(1000);
+    rig.joinLate(rig.clients.size() - 1);
     const auto key = std::find_if(late.items.begin(), late.items.end(), [](const ItemKeyGoalEvent& item) {
         return item.kind == ItemKind::Key && item.id == 0x18;
     });
@@ -376,6 +404,7 @@ TEST("weaponStay and item ownership flags reach every client") {
     rig.start(identity("Host"), Rules{8, false, true, false, true, 3}); // weaponStay off
     rig.addClient(identity("C1"), 10 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.clientEngines[0]->captured.push_back(ItemKeyGoalEvent{0, ItemKind::Weapon, 7, 0, 0});
     rig.drive(600);
@@ -392,6 +421,7 @@ TEST("host enemy snapshots drive client visuals and keep client AI disabled") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     std::vector<EnemyState> enemies;
     for (int i = 0; i < 50; ++i) {
@@ -425,6 +455,7 @@ TEST("the host retargets enemies at the nearest alive player") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.hostEngine.enemySamples = {
         {501, {12 * one, 0, 0}, 0, -1, 0, 0, 10, 0},
@@ -455,6 +486,7 @@ TEST("client enemy damage is applied by the host and broadcast") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.hostEngine.enemyHp[42] = 20;
     rig.hostEngine.enemySamples = {{42, {5 * one, 0, 0}, 0, -1, 0, 0, 20, 0}};
@@ -488,6 +520,7 @@ TEST("projectiles and explosions replicate without echoing to their owner") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
 
     rig.clientEngines[0]->captured.push_back(
         ProjectileSpawnEvent{0, 2, {one, 0, 0}, {0, 0, one}, 9 * one, 21});
@@ -518,6 +551,7 @@ TEST("doom respawn revives a dead remote player without ending the mission") {
     auto& c1 = rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
     const auto victimId = rig.clientId(0);
 
     rig.hostEngine.respawnSpot = RespawnLocation{{5 * one, 0, 0}, 7};
@@ -534,7 +568,7 @@ TEST("doom respawn revives a dead remote player without ending the mission") {
     CHECK((rig.clientEngines[0]->snapshot.player.flags & Alive) == Alive);
     CHECK(rig.clientEngines[1]->combats.empty()); // only the victim is notified
     CHECK(rig.host->session->view().connected());
-    CHECK_EQ(rig.host->session->view().level.sessionGeneration, 1u);
+    CHECK_EQ(rig.host->session->view().level.sessionGeneration, 2u);
 
     rig.drive(2000);
     CHECK_EQ(rig.clientEngines[0]->respawns.size(), 1u); // no respawn loop
@@ -546,6 +580,7 @@ TEST("doom respawn disabled leaves the dead player dead") {
     rig.start(identity("Host"), Rules{8, false, false, true, true, 3});
     auto& c1 = rig.addClient(identity("C1"), 10 * one);
     rig.drive(1300);
+    rig.startMatch();
     const auto victimId = rig.clientId(0);
 
     rig.hostEngine.respawnSpot = RespawnLocation{{5 * one, 0, 0}, 7};
@@ -564,6 +599,7 @@ TEST("friendly fire filters teammate damage and relays it when enabled") {
         rig.start(identity("Host"), Rules{8, false, true, true, true, 3}); // friendlyFire off
         auto& client = rig.addClient(identity("C1"), 10 * one);
         rig.drive(1300);
+        rig.startMatch();
         const auto clientId = rig.clientId(0);
         rig.hostEngine.captured.push_back(
             PlayerCombatEvent{clientId, 0, 10, false, {0, 0, 0}, -1});
@@ -583,6 +619,7 @@ TEST("friendly fire filters teammate damage and relays it when enabled") {
         rig.start(identity("Host"), Rules{8, true, true, true, true, 3}); // friendlyFire on
         auto& client = rig.addClient(identity("C1"), 10 * one);
         rig.drive(1300);
+        rig.startMatch();
         const auto clientId = rig.clientId(0);
         rig.hostEngine.captured.push_back(
             PlayerCombatEvent{clientId, 0, 10, false, {0, 0, 0}, -1});
@@ -599,6 +636,7 @@ TEST("shutdown clears rules, restores AI and drops every remote") {
     rig.addClient(identity("C1"), 10 * one);
     rig.addClient(identity("C2"), 20 * one);
     rig.drive(1300);
+    rig.startMatch();
     REQUIRE_EQ(rig.hostEngine.live.size(), std::size_t{2});
 
     rig.hostManager->shutdown();
@@ -615,6 +653,171 @@ TEST("shutdown clears rules, restores AI and drops every remote") {
         CHECK(engine->rulesCleared);
         CHECK(engine->aiEnabled);
     }
+}
+
+TEST("lobby sessions never load a level until the host starts the match") {
+    Rig rig;
+    rig.start(identity("Host"));
+    rig.addClient(identity("C1"), 10 * one);
+    rig.addClient(identity("C2"), 20 * one);
+    rig.drive(2200);
+
+    CHECK_FALSE(rig.host->session->view().lobby.inMatch);
+    CHECK_FALSE(rig.host->session->view().matchJoined);
+    CHECK_EQ(rig.hostEngine.loads, 0u);
+    CHECK_EQ(rig.hostEngine.spawns, 0u);
+    CHECK(rig.hostEngine.live.empty());
+    for (const auto& engine : rig.clientEngines) {
+        CHECK_EQ(engine->loads, 0u);
+        CHECK_EQ(engine->spawns, 0u);
+        CHECK(engine->live.empty());
+        CHECK_FALSE(engine->rules.has_value()); // no rules before the match either
+    }
+    CHECK_EQ(rig.hostEngine.hud.size(), std::size_t{0}); // join lines wait for the match
+
+    rig.startMatch();
+    CHECK(rig.host->session->view().lobby.inMatch);
+    CHECK(rig.host->session->view().matchJoined);
+    CHECK_EQ(rig.hostEngine.loads, 1u);
+    CHECK_EQ(rig.hostEngine.spawns, 2u);
+    CHECK_EQ(rig.hostEngine.live.size(), std::size_t{2});
+    for (const auto& engine : rig.clientEngines) {
+        CHECK_EQ(engine->loads, 1u);
+        CHECK_EQ(engine->spawns, 2u);
+        CHECK_EQ(engine->live.size(), std::size_t{2});
+        CHECK(engine->rules.has_value());
+    }
+}
+
+TEST("a late drop-in loads nothing until it calls joinMatch") {
+    Rig rig;
+    rig.start(identity("Host"));
+    auto& early = rig.addClient(identity("Early"), 10 * one);
+    rig.drive(1300);
+    rig.startMatch();
+    REQUIRE(rig.host->session->view().lobby.inMatch);
+    REQUIRE_EQ(rig.hostEngine.spawns, 1u);
+
+    rig.addClient(identity("Late"), 30 * one);
+    rig.drive(2000);
+    const auto lateIndex = rig.clients.size() - 1;
+    auto& lateSession = *rig.clients[lateIndex]->session;
+    auto& lateEngine = *rig.clientEngines[lateIndex];
+    REQUIRE(lateSession.view().connected());
+    CHECK(lateSession.view().lobby.inMatch);   // joins an active match
+    CHECK_FALSE(lateSession.view().matchJoined); // but does not enter it yet
+    CHECK_EQ(lateEngine.loads, 0u);
+    CHECK_EQ(lateEngine.spawns, 0u);
+    CHECK(lateEngine.live.empty());
+    CHECK_EQ(rig.hostEngine.spawns, 1u); // only Early so far
+    CHECK_EQ(rig.hostEngine.live.size(), std::size_t{1});
+
+    rig.joinLate(lateIndex);
+    CHECK(lateSession.view().matchJoined);
+    CHECK_EQ(lateEngine.loads, 1u);
+    CHECK_EQ(lateEngine.spawns, 2u); // the host and Early
+    CHECK_EQ(lateEngine.live.size(), std::size_t{2});
+    CHECK(lateEngine.visualOf("Host") != nullptr);
+    CHECK(lateEngine.visualOf("Early") != nullptr);
+    CHECK_EQ(rig.hostEngine.spawns, 2u); // Late became visible after joining
+    CHECK_EQ(rig.hostEngine.live.size(), std::size_t{2});
+    CHECK(early.snapshot.loaded);
+}
+
+TEST("a guest aborting to the main menu disconnects instead of relaunching") {
+    Rig rig;
+    rig.start(identity("Host"));
+    auto& c1 = rig.addClient(identity("C1"), 10 * one);
+    rig.addClient(identity("C2"), 20 * one);
+    rig.drive(1300);
+    rig.startMatch();
+    REQUIRE_EQ(rig.hostEngine.live.size(), std::size_t{2});
+    auto& engine = *rig.clientEngines[0];
+    const auto loadsBefore = engine.loads;
+    const auto spawnsBefore = engine.spawns;
+    REQUIRE(engine.snapshot.loaded);
+    REQUIRE_EQ(loadsBefore, 1u);
+
+    // The player quits the mission from the pause menu back to the front end.
+    c1.abortToMainMenu();
+    rig.drive(1500);
+
+    const auto view = rig.clients[0]->session->view();
+    CHECK_FALSE(view.connected());
+    CHECK_EQ(view.status, std::string("Returned to main menu"));
+    CHECK_EQ(view.localId, kNoPlayer);
+    CHECK_EQ(engine.loads, loadsBefore); // no relaunch loop
+    CHECK_EQ(engine.spawns, spawnsBefore);
+    CHECK(engine.live.empty());
+    CHECK(engine.rulesCleared);
+    CHECK(engine.aiEnabled);
+    CHECK_EQ(engine.menuReturns, 0u); // it disconnected itself, no abort call
+    CHECK(rig.clientManagers[0]->local().inMainMenu);
+    CHECK_FALSE(rig.clientManagers[0]->local().loaded);
+
+    CHECK_EQ(occupiedSlots(rig.host->session->view().lobby), std::uint8_t{2});
+    CHECK_EQ(rig.hostEngine.live.size(), std::size_t{1});
+    CHECK_EQ(rig.hostEngine.despawns, 1u);
+    CHECK(rig.hostEngine.hasHud("C1 left"));
+}
+
+TEST("returning the session to the lobby aborts every engine to the main menu") {
+    Rig rig;
+    rig.start(identity("Host"));
+    rig.addClient(identity("C1"), 10 * one);
+    rig.addClient(identity("C2"), 20 * one);
+    rig.drive(1300);
+    rig.startMatch();
+    REQUIRE(rig.host->session->view().lobby.inMatch);
+    REQUIRE_EQ(rig.hostEngine.live.size(), std::size_t{2});
+
+    REQUIRE(rig.host->session->returnToLobby());
+    rig.drive(1500);
+
+    CHECK_FALSE(rig.host->session->view().lobby.inMatch);
+    CHECK_FALSE(rig.host->session->view().matchJoined);
+    CHECK_EQ(rig.host->session->view().level.sessionGeneration, 3u);
+    CHECK_EQ(rig.hostEngine.menuReturns, 1u);
+    CHECK_EQ(rig.hostEngine.loads, 1u); // returning does not reload
+    CHECK(rig.hostEngine.live.empty());
+    CHECK(rig.hostEngine.rulesCleared);
+    CHECK(rig.hostEngine.aiEnabled);
+    CHECK(rig.hostManager->local().inMainMenu);
+    for (std::size_t i = 0; i < rig.clientEngines.size(); ++i) {
+        const auto& engine = *rig.clientEngines[i];
+        CHECK_EQ(engine.menuReturns, 1u);
+        CHECK_EQ(engine.loads, 1u);
+        CHECK(engine.live.empty());
+        CHECK(engine.rulesCleared);
+        CHECK(engine.aiEnabled);
+        CHECK(rig.clientManagers[i]->local().inMainMenu);
+    }
+}
+
+TEST("the bridge exposes the main menu state and the multiplayer callback") {
+    Rig rig;
+    rig.start(identity("Host"));
+    rig.drive(200);
+    CHECK_FALSE(rig.hostManager->local().inMainMenu);
+
+    rig.hostEngine.snapshot.inMainMenu = true;
+    rig.drive(100);
+    CHECK(rig.hostManager->local().inMainMenu);
+
+    bool opened = false;
+    rig.hostEngine.setOpenMultiplayerCallback([&opened] { opened = true; });
+    CHECK_EQ(rig.hostEngine.openMultiplayerInstalls, 1u);
+    REQUIRE(static_cast<bool>(rig.hostEngine.openMultiplayer));
+    rig.hostEngine.openMultiplayer();
+    CHECK(opened);
+
+    CHECK(rig.hostEngine.returnToMainMenu());
+    CHECK_EQ(rig.hostEngine.menuReturns, 1u);
+    CHECK(rig.hostEngine.snapshot.inMainMenu);
+    CHECK_FALSE(rig.hostEngine.snapshot.loaded);
+    rig.drive(100);
+    CHECK(rig.hostManager->local().inMainMenu);
+    CHECK_FALSE(rig.hostManager->local().loaded);
 }
 
 DFTEST_MAIN

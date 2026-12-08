@@ -7,6 +7,7 @@
 #include "game/engine_interface.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -54,6 +55,10 @@ struct MockEngine final : df::game::IEngineBridge {
     std::map<std::uint32_t, int> enemyHp;
     std::optional<df::game::RespawnLocation> respawnSpot;
     bool loadSucceeds{true};
+    // Native main menu integration: the MULTIJUGADOR callback and the abort.
+    std::function<void()> openMultiplayer;
+    unsigned openMultiplayerInstalls{};
+    unsigned menuReturns{};
 
     bool installHooks() override {
         ++installs;
@@ -174,6 +179,25 @@ struct MockEngine final : df::game::IEngineBridge {
         snapshot.player.health = 100;
     }
     void showHudMessage(std::string_view message) override { hud.emplace_back(message); }
+    void setOpenMultiplayerCallback(std::function<void()> callback) override {
+        openMultiplayer = std::move(callback);
+        ++openMultiplayerInstalls;
+    }
+    // Models the pause-menu abort: mission unloaded, main menu showing.
+    bool returnToMainMenu() override {
+        ++menuReturns;
+        abortToMainMenu();
+        return true;
+    }
+
+    // Same engine-visible outcome, but initiated by the player instead of the DLL.
+    void abortToMainMenu() {
+        snapshot.loaded = false;
+        snapshot.loading = false;
+        snapshot.inMainMenu = true;
+        snapshot.player = {};
+        dropHandles();
+    }
 
     void dropHandles() {
         live.clear();

@@ -43,6 +43,8 @@ std::set<std::uint8_t> localIds(const std::vector<std::unique_ptr<CoopSession>>&
     return ids;
 }
 
+std::int32_t fixed(int value) { return static_cast<std::int32_t>(value * 65536); }
+
 } // namespace
 
 TEST("eight players join, sync state, chat and change level over real localhost UDP") {
@@ -66,16 +68,60 @@ TEST("eight players join, sync state, chat and change level over real localhost 
         CHECK_LT(client->view().localId, static_cast<std::uint8_t>(kMaxPlayers));
         CHECK_EQ(occupiedSlots(client->view().lobby), std::uint8_t{8});
         CHECK_EQ(client->view().lobby.slots[kHostId].identity.name, std::string("Host"));
+        // Protocol v2: joining puts everyone in the lobby, not in the match.
+        CHECK_FALSE(client->view().lobby.inMatch);
+        CHECK_FALSE(client->view().matchJoined);
+        CHECK_EQ(client->view().level.sessionGeneration, 1u);
     }
     CHECK_EQ(host->view().mode, SessionMode::hosting);
     CHECK_EQ(host->view().localId, kHostId);
     CHECK_EQ(occupiedSlots(host->view().lobby), std::uint8_t{8});
     CHECK_EQ(host->view().lobby.slots[kHostId].identity.name, std::string("Host"));
+    CHECK_FALSE(host->view().lobby.inMatch);
+    CHECK_FALSE(host->view().matchJoined);
+
+    // Gameplay state is gated while in the lobby: this update must be dropped.
+    {
+        PlayerState early;
+        early.seq = 1;
+        early.timestampMs = 900;
+        early.pos = {fixed(99), 0, 0};
+        early.health = 55;
+        early.flags = static_cast<std::uint8_t>(Alive | InLevel);
+        CHECK(clients[0]->send(early));
+        realDrive(300, all);
+        const auto id = clients[0]->view().localId;
+        CHECK_EQ(host->view().lobby.slots[id].health, static_cast<std::uint16_t>(100));
+    }
+
+    // Everyone marks themselves ready, including a toggled slot.
+    for (int i = 0; i < 7; ++i) {
+        CHECK(clients[static_cast<std::size_t>(i)]->setLobbyReady(true));
+    }
+    realDrive(500, all);
+    CHECK(clients[0]->setLobbyReady(false));
+    realDrive(300, all);
+    CHECK_FALSE(host->view().lobby.slots[clients[0]->view().localId].lobbyReady);
+    CHECK(clients[0]->setLobbyReady(true));
+    realDrive(500, all);
+    for (int i = 0; i < 7; ++i) {
+        const auto id = clients[static_cast<std::size_t>(i)]->view().localId;
+        CHECK(host->view().lobby.slots[id].lobbyReady);
+    }
+
+    // The host flips the lobby into the match; the generation advances.
+    REQUIRE(host->startMatch());
+    realDrive(800, all);
+    for (auto* session : all) {
+        CHECK(session->view().lobby.inMatch);
+        CHECK(session->view().matchJoined);
+        CHECK_EQ(session->view().level.sessionGeneration, 2u);
+    }
 
     // Every client publishes a PlayerState; the host and all peers converge.
     for (int i = 0; i < 7; ++i) {
         PlayerState state;
-        state.seq = 1;
+        state.seq = 2;
         state.timestampMs = 1000;
         state.pos = {static_cast<Fixed>((i + 1) * 65536), 0, 0};
         state.yaw = static_cast<Angle>(100 + i);
@@ -114,7 +160,7 @@ TEST("eight players join, sync state, chat and change level over real localhost 
     for (auto* session : all) {
         CHECK_EQ(session->view().level.levelIndex, 7);
         CHECK_EQ(session->view().level.difficulty, 2);
-        CHECK_EQ(session->view().level.sessionGeneration, 2u);
+        CHECK_EQ(session->view().level.sessionGeneration, 3u);
         CHECK_EQ(session->view().level.levelName, std::string(kLevelNames[7]));
     }
 
@@ -207,9 +253,9 @@ TEST("LAN discovery advertises host metadata over loopback broadcast") {
     realDrive(1300, all); // one more announcement round
     const auto games = browser->view().games;
     REQUIRE(!games.empty());
-    // The same host may answer once per local interface it was pinged on
-    // (broadcast address and 127.0.0.1). Every alias must describe the same
-    // game port and metadata; see the discovery duplicate finding in the report.
+    // The same host answers once per interface it was pinged on (broadcast and
+    // 127.0.0.1); the loopback alias must be folded into the LAN entry.
+    CHECK_EQ(games.size(), std::size_t{1});
     std::set<std::uint16_t> gamePorts;
     for (const auto& game : games) {
         gamePorts.insert(game.info.gamePort);
@@ -221,6 +267,7 @@ TEST("LAN discovery advertises host metadata over loopback broadcast") {
         CHECK_EQ(game.info.levelIndex, 5);
         CHECK_EQ(game.info.levelName, std::string(kLevelNames[5]));
         CHECK_EQ(game.info.protocolVersion, kProtocolVersion);
+        CHECK_FALSE(game.info.inMatch); // still in the lobby
     }
     CHECK_EQ(gamePorts.size(), std::size_t{1});
 
@@ -349,6 +396,262 @@ TEST("joining an address with no host times out cleanly") {
     CHECK_FALSE(view.connected());
     CHECK(view.status == "Reliable delivery timed out" || view.status == "Join timed out");
     CHECK_EQ(view.localId, kNoPlayer);
+}
+
+TEST("protocol v2 lobby workflow keeps profiles, readiness and rules live until start") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"), {}, 0, 1);
+    for (int i = 0; i < 7; ++i) lobby.addClient(identity("C" + std::to_string(i + 1)));
+    lobby.drive(1500);
+    for (const auto& client : lobby.clients) REQUIRE(client->session->view().connected());
+
+    const auto hostView = lobby.host->session->view();
+    CHECK_FALSE(hostView.lobby.inMatch);
+    CHECK_FALSE(hostView.matchJoined);
+    CHECK_EQ(hostView.level.sessionGeneration, 1u);
+    CHECK(hostView.lobby.slots[kHostId].lobbyReady); // the host is always ready
+    for (const auto& client : lobby.clients) {
+        CHECK_FALSE(client->session->view().lobby.inMatch);
+        CHECK_FALSE(client->session->view().matchJoined);
+        CHECK_EQ(client->session->view().level.sessionGeneration, 1u);
+    }
+
+    // Profile edits are live and reach the host and every peer.
+    for (int i = 0; i < 7; ++i) {
+        const auto sprite = static_cast<std::uint8_t>(i + 1);
+        const Color color{static_cast<std::uint8_t>(10 * i), static_cast<std::uint8_t>(20 + i),
+                          static_cast<std::uint8_t>(30 + i)};
+        CHECK(lobby.clients[static_cast<std::size_t>(i)]->session->updateProfile(
+            identity("P" + std::to_string(i + 1), sprite, color)));
+    }
+    lobby.drive(700);
+    for (int i = 0; i < 7; ++i) {
+        const auto id = lobby.clients[static_cast<std::size_t>(i)]->session->view().localId;
+        const auto expectedName = "P" + std::to_string(i + 1);
+        const auto expectedSprite = static_cast<std::uint8_t>(i + 1);
+        CHECK_EQ(lobby.host->session->view().lobby.slots[id].identity.name, std::string(expectedName));
+        CHECK_EQ(lobby.host->session->view().lobby.slots[id].identity.sprite, expectedSprite);
+        for (const auto& client : lobby.clients) {
+            CHECK_EQ(client->session->view().lobby.slots[id].identity.name, std::string(expectedName));
+            CHECK_EQ(client->session->view().lobby.slots[id].identity.sprite, expectedSprite);
+        }
+    }
+
+    // Invalid profile edits are refused before anything is sent.
+    CHECK_FALSE(lobby.clients[0]->session->updateProfile(identity("")));
+    auto badSprite = identity("Bad", 0);
+    badSprite.sprite = static_cast<std::uint8_t>(kSprites.size());
+    CHECK_FALSE(lobby.clients[0]->session->updateProfile(badSprite));
+    CHECK_FALSE(lobby.host->session->updateProfile(identity(""))); // host refusal path
+    CHECK_EQ(lobby.host->session->view().lobby.slots[kHostId].identity.name, std::string("Host"));
+
+    // Readiness toggles are live both ways.
+    for (const auto& client : lobby.clients) CHECK(client->session->setLobbyReady(true));
+    lobby.drive(600);
+    for (const auto& client : lobby.clients) {
+        CHECK(lobby.host->session->view().lobby.slots[client->session->view().localId].lobbyReady);
+    }
+    const auto toggledId = lobby.clients[2]->session->view().localId;
+    CHECK(lobby.clients[2]->session->setLobbyReady(false));
+    lobby.drive(400);
+    CHECK_FALSE(lobby.host->session->view().lobby.slots[toggledId].lobbyReady);
+    CHECK(lobby.clients[2]->session->setLobbyReady(true));
+    lobby.drive(500);
+    CHECK(lobby.host->session->view().lobby.slots[toggledId].lobbyReady);
+
+    // The host updates rules, mission and difficulty live.
+    const Rules liveRules{8, true, true, false, true, 6};
+    REQUIRE(lobby.host->session->updateLobbyConfig(liveRules, 9, 2));
+    lobby.drive(700);
+    CHECK(lobby.host->session->view().lobby.rules == liveRules);
+    CHECK_EQ(lobby.host->session->view().lobby.levelIndex, 9);
+    CHECK_EQ(lobby.host->session->view().lobby.difficulty, 2);
+    CHECK_EQ(lobby.host->session->view().level.levelIndex, 9);
+    CHECK_EQ(lobby.host->session->view().level.levelName, std::string(kLevelNames[9]));
+    CHECK_EQ(lobby.host->session->view().level.sessionGeneration, 1u); // config only
+    for (const auto& client : lobby.clients) {
+        CHECK(client->session->view().lobby.rules == liveRules);
+        CHECK_EQ(client->session->view().lobby.levelIndex, 9);
+        CHECK_EQ(client->session->view().level.levelIndex, 9);
+        CHECK_EQ(client->session->view().level.levelName, std::string(kLevelNames[9]));
+        CHECK_EQ(client->session->view().level.sessionGeneration, 1u);
+    }
+
+    // A rule set that would drop connected players is ignored, and malformed
+    // configurations never even leave the host.
+    CHECK(lobby.host->session->updateLobbyConfig(Rules{2, false, false, false, false, 3}, 0, 0));
+    lobby.drive(400);
+    CHECK(lobby.host->session->view().lobby.rules == liveRules);
+    CHECK_EQ(lobby.host->session->view().lobby.levelIndex, 9);
+    CHECK_FALSE(lobby.host->session->updateLobbyConfig(Rules{}, 14, 1));
+    CHECK_FALSE(lobby.host->session->updateLobbyConfig(Rules{}, 0, 3));
+
+    // Only the host may drive match control.
+    CHECK_FALSE(lobby.clients[0]->session->startMatch());
+    CHECK_FALSE(lobby.clients[0]->session->returnToLobby());
+    CHECK_FALSE(lobby.host->session->joinMatch());
+
+    // A soft start is blocked while one player is not ready.
+    CHECK(lobby.clients[4]->session->setLobbyReady(false));
+    lobby.drive(400);
+    CHECK(lobby.host->session->startMatch(false));
+    lobby.drive(700);
+    CHECK_FALSE(lobby.host->session->view().lobby.inMatch);
+    CHECK_EQ(lobby.host->session->view().level.sessionGeneration, 1u);
+
+    // With everyone ready the same call transitions the whole lobby.
+    CHECK(lobby.clients[4]->session->setLobbyReady(true));
+    lobby.drive(500);
+    CHECK(lobby.host->session->startMatch(false));
+    lobby.drive(900);
+    CHECK(lobby.host->session->view().lobby.inMatch);
+    CHECK(lobby.host->session->view().matchJoined);
+    CHECK_EQ(lobby.host->session->view().level.sessionGeneration, 2u);
+    CHECK_EQ(lobby.host->session->view().level.levelIndex, 9);
+    for (const auto& client : lobby.clients) {
+        CHECK(client->session->view().lobby.inMatch);
+        CHECK(client->session->view().matchJoined);
+        CHECK_EQ(client->session->view().level.sessionGeneration, 2u);
+        CHECK_EQ(client->session->view().level.levelIndex, 9);
+    }
+}
+
+TEST("discovery reports lobby then match status and folds loopback aliases") {
+    dftest::Sim sim;
+    auto host = dftest::makeNode(sim.bus);
+    auto browser = dftest::makeNode(sim.bus);
+    REQUIRE(host->session->host(kGamePort, identity("Alias Host"), {}, 4, 1));
+    // The host answers on the interface the ping arrived on; the browser pings
+    // both broadcast and loopback, so it sees two aliases for one game.
+    host->discovery->sourceIp = [](Endpoint to) {
+        return to.ip == dftest::kLoopbackIp ? dftest::kLoopbackIp : 0xC0A8010Au;
+    };
+    browser->discovery->sourceIp = [](Endpoint to) {
+        return to.ip == 0xFFFFFFFFu ? 0xC0A8010Au : dftest::kLoopbackIp;
+    };
+    REQUIRE(browser->session->discover());
+    std::vector<dftest::Node*> all{host.get(), browser.get()};
+    sim.drive(1600, all);
+    REQUIRE_EQ(browser->session->view().games.size(), std::size_t{1});
+    {
+        const auto view = browser->session->view();
+        const auto& game = view.games.front();
+        CHECK_EQ(game.endpoint.ip, 0xC0A8010Au); // LAN entry wins over 127.0.0.1
+        CHECK_EQ(game.endpoint.port, kGamePort);
+        CHECK_EQ(game.info.gamePort, kGamePort);
+        CHECK_EQ(game.info.serverName, std::string("Alias Host"));
+        CHECK_EQ(game.info.levelIndex, 4);
+        CHECK_EQ(game.info.protocolVersion, kProtocolVersion);
+        CHECK_FALSE(game.info.inMatch);
+    }
+
+    // Starting a match flips the advertised status without adding an entry.
+    REQUIRE(host->session->startMatch(true));
+    sim.drive(2600, all);
+    REQUIRE_EQ(browser->session->view().games.size(), std::size_t{1});
+    CHECK(browser->session->view().games.front().info.inMatch);
+    CHECK_EQ(browser->session->view().games.front().endpoint.ip, 0xC0A8010Au);
+}
+
+TEST("late drop-in sees an active match but only enters after joinMatch") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"));
+    auto* early = lobby.addClient(identity("Early"));
+    lobby.drive(900);
+    REQUIRE(early->session->view().connected());
+    REQUIRE(lobby.host->session->startMatch(true)); // force: Early is not ready
+    lobby.drive(800);
+    REQUIRE(lobby.host->session->view().lobby.inMatch);
+    REQUIRE(early->session->view().lobby.inMatch);
+    REQUIRE(early->session->view().matchJoined);
+    CHECK_EQ(early->session->view().level.sessionGeneration, 2u);
+
+    auto* late = lobby.addClient(identity("Late"));
+    lobby.drive(900);
+    REQUIRE(late->session->view().connected());
+    const auto firstView = late->session->view();
+    CHECK(firstView.lobby.inMatch);            // the session is in a match
+    CHECK_FALSE(firstView.matchJoined);        // but this guest has not joined it
+    CHECK_EQ(firstView.level.sessionGeneration, 2u);
+    CHECK_EQ(firstView.level.levelIndex, 0);
+    CHECK_EQ(occupiedSlots(lobby.host->session->view().lobby), std::uint8_t{3});
+
+    // Gameplay traffic from a guest that has not entered the match is dropped.
+    PlayerState earlyState;
+    earlyState.seq = 1;
+    earlyState.timestampMs = 5000;
+    earlyState.pos = {fixed(11), 0, 0};
+    earlyState.health = 42;
+    earlyState.flags = static_cast<std::uint8_t>(Alive | InLevel);
+    CHECK(late->session->send(earlyState));
+    lobby.drive(400);
+    const auto lateId = late->session->view().localId;
+    CHECK_EQ(lobby.host->session->view().lobby.slots[lateId].health, static_cast<std::uint16_t>(100));
+
+    // Chat is still allowed while waiting in the lobby.
+    CHECK(late->session->send(ChatMessage{0, "joining soon"}));
+    lobby.drive(400);
+    REQUIRE(!lobby.host->session->view().chat.empty());
+    CHECK_EQ(lobby.host->session->view().chat.back().text, std::string("joining soon"));
+    CHECK(early->session->view().matchJoined);
+
+    // Entering the match unlocks the state stream.
+    REQUIRE(late->session->joinMatch());
+    lobby.drive(500);
+    CHECK(late->session->view().matchJoined);
+    earlyState.seq = 2;
+    earlyState.health = 42;
+    CHECK(late->session->send(earlyState));
+    lobby.drive(600);
+    CHECK_EQ(lobby.host->session->view().lobby.slots[lateId].health, static_cast<std::uint16_t>(42));
+    CHECK_EQ(early->session->view().lobby.slots[lateId].health, static_cast<std::uint16_t>(42));
+}
+
+TEST("returning to the lobby clears readiness and allows a fresh match") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"));
+    lobby.addClient(identity("A"));
+    lobby.addClient(identity("B"));
+    lobby.drive(1300);
+    for (const auto& client : lobby.clients) REQUIRE(client->session->view().connected());
+    for (const auto& client : lobby.clients) CHECK(client->session->setLobbyReady(true));
+    lobby.drive(600);
+    REQUIRE(lobby.host->session->startMatch());
+    lobby.drive(900);
+    const auto generation = lobby.host->session->view().level.sessionGeneration;
+    REQUIRE_EQ(generation, 2u);
+    for (const auto& client : lobby.clients) CHECK(client->session->view().matchJoined);
+
+    REQUIRE(lobby.host->session->returnToLobby());
+    lobby.drive(900);
+    const auto hostView = lobby.host->session->view();
+    CHECK_FALSE(hostView.lobby.inMatch);
+    CHECK_FALSE(hostView.matchJoined);
+    CHECK_EQ(hostView.level.sessionGeneration, generation + 1);
+    CHECK(hostView.lobby.slots[kHostId].lobbyReady);
+    for (const auto& client : lobby.clients) {
+        const auto view = client->session->view();
+        CHECK_FALSE(view.lobby.inMatch);
+        CHECK_FALSE(view.matchJoined);
+        CHECK_FALSE(view.lobby.slots[view.localId].lobbyReady); // reset for the next match
+        CHECK_EQ(view.level.sessionGeneration, generation + 1);
+    }
+
+    // A soft start is blocked again until every guest re-readies.
+    CHECK(lobby.host->session->startMatch(false));
+    lobby.drive(700);
+    CHECK_FALSE(lobby.host->session->view().lobby.inMatch);
+    for (const auto& client : lobby.clients) CHECK(client->session->setLobbyReady(true));
+    lobby.drive(500);
+    CHECK(lobby.host->session->startMatch(false));
+    lobby.drive(900);
+    CHECK(lobby.host->session->view().lobby.inMatch);
+    CHECK_EQ(lobby.host->session->view().level.sessionGeneration, generation + 2);
+    for (const auto& client : lobby.clients) {
+        CHECK(client->session->view().lobby.inMatch);
+        CHECK(client->session->view().matchJoined);
+        CHECK_EQ(client->session->view().level.sessionGeneration, generation + 2);
+    }
 }
 
 DFTEST_MAIN

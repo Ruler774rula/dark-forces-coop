@@ -3,10 +3,14 @@
 #include "test_framework.h"
 
 #include "common/pattern_scanner.h"
+#include "net/protocol.h"
+#include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
 #include "sdk/df_types.h"
+#include "sdk/wxx_decoder.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +43,24 @@ static_assert(sizeof(sdk::Trigger) == 0x70);
 static_assert(offsetof(sdk::PlayerInfo, health) == 0x40);
 static_assert(sizeof(sdk::AgentRecord) == 0x37);
 static_assert(sdk::kImageBase == 0x140000000ull);
+
+// Main menu layouts documented in df_menu_offsets.h.
+static_assert(sdk::menu::kKexStrData == 0x10);
+static_assert(sdk::menu::kTemplateSize == 0xD8);
+static_assert(sdk::menu::kTemplateLabel == 0x10);
+static_assert(sdk::menu::kTemplateHint == 0x38);
+static_assert(sdk::menu::kTemplateTargetPanel == 0x60);
+static_assert(sdk::menu::kTemplateName == 0xA8);
+static_assert(sdk::menu::kItemNameData == 0x58);
+static_assert(sdk::menu::kItemCallback == 0xD8);
+static_assert(sdk::menu::kItemCallbackImpl == 0x110);
+static_assert(sdk::menu::kPanelId == 0x08);
+static_assert(sdk::menu::kPanelItems == 0x50);
+static_assert(sdk::menu::kPanelCount == 0x5C);
+static_assert(sdk::menu::kPanelSelected == 0x68);
+static_assert(sdk::menu::kMainMenuPanelId == 3);
+static_assert(sizeof(sdk::menu::PanelEntry) == 0x10);
+static_assert(sizeof(sdk::menu::FuncImplVtable) == 6 * sizeof(void*));
 
 std::vector<std::byte> bytesOf(std::initializer_list<int> values) {
     std::vector<std::byte> bytes;
@@ -150,8 +172,111 @@ const std::vector<const sdk::DataPattern*>& keyGlobals() {
     return patterns;
 }
 
+// Every native Main Menu function pattern from df_menu_offsets.h.
+const std::vector<const sdk::Pattern*>& menuFunctions() {
+    static const std::vector<const sdk::Pattern*> patterns = {
+        &sdk::menu::pat::MenuMainBuild,
+        &sdk::menu::pat::MenuItemTemplateDestroy,
+        &sdk::menu::pat::KexStrAssign,
+        &sdk::menu::pat::MenuPanelAddItem,
+        &sdk::menu::pat::MenuPanelRebuild,
+        &sdk::menu::pat::MenuCloseAll,
+    };
+    return patterns;
+}
+
+// Every native Main Menu global from df_menu_offsets.h.
+const std::vector<const sdk::DataPattern*>& menuGlobals() {
+    static const std::vector<const sdk::DataPattern*> patterns = {
+        &sdk::menu::data::MenuItemTemplateInit,
+        &sdk::menu::data::g_mainMenuPanel,
+        &sdk::menu::data::g_menuCurrentPanel,
+        &sdk::menu::data::g_menuNextPanel,
+        &sdk::menu::data::g_inTitleScreen,
+        &sdk::menu::data::g_menuStartLevel,
+        &sdk::menu::data::g_skipBriefing,
+        &sdk::menu::data::g_cutscenesEnabled,
+        &sdk::menu::data::g_pistolOwned,
+        &sdk::menu::data::g_abortToMenu,
+    };
+    return patterns;
+}
+
 const std::filesystem::path kGameBinary =
     LR"(E:\SteamLibrary\steamapps\common\STAR WARS Dark Forces Remaster\khonsu_Shipping_Steam_x64.exe)";
+const std::filesystem::path kGameDirectory =
+    LR"(E:\SteamLibrary\steamapps\common\STAR WARS Dark Forces Remaster)";
+
+// ---- synthetic GOB fixtures (exercise the classic .WAX fallback) -----------
+void put32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
+    REQUIRE(at + 4 <= bytes.size());
+    for (int i = 0; i < 4; ++i) bytes[at + static_cast<std::size_t>(i)] =
+        static_cast<std::uint8_t>(value >> (8 * i));
+}
+
+struct GobEntry {
+    std::string name;
+    std::vector<std::uint8_t> bytes;
+};
+
+std::vector<std::uint8_t> makeGob(const std::vector<GobEntry>& entries) {
+    const std::size_t tableAt = 12; // magic + directory offset + count
+    const std::size_t dataAt = tableAt + entries.size() * 21;
+    std::vector<std::uint8_t> gob(dataAt, 0);
+    put32(gob, 0, 0x0A424F47u); // "GOB\n"
+    put32(gob, 4, 8);
+    put32(gob, 8, static_cast<std::uint32_t>(entries.size()));
+    std::size_t offset = dataAt;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        const std::size_t at = tableAt + i * 21;
+        put32(gob, at, static_cast<std::uint32_t>(offset));
+        put32(gob, at + 4, static_cast<std::uint32_t>(entry.bytes.size()));
+        for (std::size_t c = 0; c < entry.name.size() && c < 12; ++c) {
+            gob[at + 8 + c] = static_cast<std::uint8_t>(entry.name[c]);
+        }
+        gob.insert(gob.end(), entry.bytes.begin(), entry.bytes.end());
+        offset += entry.bytes.size();
+    }
+    return gob;
+}
+
+// One animation, one view, one uncompressed 2x2 cell, column-major like WAX.
+std::vector<std::uint8_t> makeWax() {
+    std::vector<std::uint8_t> wax(0x280, 0);
+    put32(wax, 0x20, 0x100);          // anim 0 at 0x100
+    put32(wax, 0x11C, 0x1A0);         // view 0 at 0x1A0
+    put32(wax, 0x1B0, 0x240);         // frame 0 at 0x240
+    put32(wax, 0x240, 0);             // left
+    put32(wax, 0x244, 0);             // top
+    put32(wax, 0x248, 0);             // flip
+    put32(wax, 0x24C, 0x260);         // cell at 0x260
+    put32(wax, 0x260, 2);             // width
+    put32(wax, 0x264, 2);             // height
+    put32(wax, 0x268, 0);             // uncompressed
+    put32(wax, 0x26C, 4);             // data size
+    wax[0x278] = 1;                   // x=0, bottom pixel
+    wax[0x279] = 2;                   // x=0, top pixel
+    wax[0x27A] = 3;                   // x=1, bottom pixel
+    wax[0x27B] = 4;                   // x=1, top pixel
+    return wax;
+}
+
+struct TempGame {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "df_coop_wax_fallback";
+    TempGame() { std::filesystem::create_directories(dir); }
+    ~TempGame() {
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+    }
+};
+
+void writeFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    REQUIRE(static_cast<bool>(out));
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(static_cast<bool>(out));
+}
 
 } // namespace
 
@@ -263,6 +388,28 @@ TEST("SDK layouts and constants match the documented engine bytes") {
     CHECK_NEAR(sdk::fixedToFloat(0x10000), 1.0f, 1e-9);
     CHECK_EQ(sdk::floatToFixed(1.0f), 0x10000);
     CHECK_EQ(sdk::floatToFixed(0.5f), 0x8000);
+
+    // Main Menu layouts and pattern tables.
+    CHECK_EQ(sizeof(sdk::menu::PanelEntry), std::size_t{0x10});
+    CHECK_EQ(sizeof(sdk::menu::FuncImplVtable), std::size_t{6 * sizeof(void*)});
+    CHECK_EQ(sdk::menu::kMainMenuPanelId, 3);
+    CHECK_EQ(sdk::menu::kTemplateSize, std::size_t{0xD8});
+    CHECK_EQ(sdk::menu::kPanelCount, std::size_t{0x5C});
+    CHECK_EQ(menuFunctions().size(), std::size_t{6});
+    CHECK_EQ(menuGlobals().size(), std::size_t{10});
+    CHECK_EQ(menuFunctions().size() + menuGlobals().size(), std::size_t{16});
+    for (const auto* pattern : menuFunctions()) {
+        CHECK_NOT_NULL(pattern->name);
+        CHECK_NOT_NULL(pattern->ida);
+        CHECK_NE(pattern->rva, 0u);
+    }
+    for (const auto* pattern : menuGlobals()) {
+        CHECK_NOT_NULL(pattern->name);
+        CHECK_NOT_NULL(pattern->ida);
+        CHECK_NE(pattern->rva, 0u);
+        CHECK_NE(pattern->instrLen, 0u);
+        CHECK_NE(pattern->matchRva, 0u);
+    }
 }
 
 TEST("resolveData applies the recorded RIP-relative displacement") {
@@ -338,6 +485,146 @@ TEST("real game binary resolves every bridge pattern at its exact RVA") {
     // Ambiguity and absence are detected on the real image as well.
     CHECK_NULL(scanner.findUnique("48 8B 05"));
     CHECK_NULL(scanner.findUnique("DE AD BE EF DE AD BE EF DE AD BE EF DE AD BE EF"));
+}
+
+TEST("real game binary resolves every native main menu pattern at its exact RVA") {
+    std::error_code probeError;
+    if (!std::filesystem::exists(kGameBinary, probeError) || probeError) {
+        std::printf("    skipped: %ls is not installed\n", kGameBinary.c_str());
+        return;
+    }
+    const auto image = loadPeText(kGameBinary);
+    REQUIRE(image.has_value());
+    CHECK_EQ(image->timestamp, sdk::kPeTimestamp);
+    CHECK_EQ(image->machine, std::uint16_t{0x8664});
+
+    const PatternScanner scanner(std::span<const std::byte>(image->text.data(), image->text.size()));
+    unsigned found = 0;
+    for (const auto* pattern : menuFunctions()) {
+        const auto* match = scanner.findUnique(pattern->ida);
+        ++dftest::state().checks;
+        if (!match) {
+            dftest::reportFailure(__FILE__, __LINE__,
+                std::string("menu function pattern missing or ambiguous: ") + pattern->name);
+            continue;
+        }
+        ++found;
+        const auto rva = static_cast<std::int64_t>(image->textRva) +
+            static_cast<std::int64_t>(match - image->text.data());
+        CHECK_MSG(rva == static_cast<std::int64_t>(pattern->rva),
+                  std::string(pattern->name) + " RVA 0x" + std::to_string(rva) + " != 0x" +
+                      std::to_string(pattern->rva));
+    }
+    for (const auto* pattern : menuGlobals()) {
+        const auto* match = scanner.findUnique(pattern->ida);
+        ++dftest::state().checks;
+        if (!match) {
+            dftest::reportFailure(__FILE__, __LINE__,
+                std::string("menu global pattern missing or ambiguous: ") + pattern->name);
+            continue;
+        }
+        ++found;
+        const auto matchRva = static_cast<std::int64_t>(image->textRva) +
+            static_cast<std::int64_t>(match - image->text.data());
+        CHECK_MSG(matchRva == static_cast<std::int64_t>(pattern->matchRva),
+                  std::string(pattern->name) + " match RVA 0x" + std::to_string(matchRva) +
+                      " != 0x" + std::to_string(pattern->matchRva));
+        const auto base = reinterpret_cast<std::uintptr_t>(image->text.data());
+        const auto resolved = sdk::resolveData(match, *pattern);
+        const auto delta = static_cast<std::int64_t>(resolved) - static_cast<std::int64_t>(base);
+        const auto rva = static_cast<std::int64_t>(image->textRva) + delta;
+        CHECK_MSG(rva == static_cast<std::int64_t>(pattern->rva),
+                  std::string(pattern->name) + " resolved 0x" + std::to_string(rva) +
+                      " != 0x" + std::to_string(pattern->rva));
+    }
+    CHECK_EQ(found, static_cast<unsigned>(menuFunctions().size() + menuGlobals().size()));
+    CHECK_EQ(found, 16u);
+    std::printf("    resolved %u native main menu patterns\n", found);
+}
+
+TEST("real game sprites decode to complete RGBA frames through the .WXX decoder") {
+    std::error_code probeError;
+    if (!std::filesystem::exists(kGameDirectory, probeError) || probeError) {
+        std::printf("    skipped: %ls is not installed\n", kGameDirectory.c_str());
+        return;
+    }
+    CHECK(std::filesystem::exists(kGameDirectory / "sprites.gob", probeError));
+    CHECK(std::filesystem::exists(kGameDirectory / "enhanced.gob", probeError));
+    CHECK(std::filesystem::exists(kGameDirectory / "dark.gob", probeError));
+
+    for (const char* sprite : df::net::kSprites) {
+        for (const int anim : {0, 5}) {
+            for (const int view : {0, 4}) {
+                const auto frames = df::sdk::loadSpritePreviewFrames(kGameDirectory, sprite, anim, view);
+                CHECK_MSG(!frames.empty(), std::string("no frames decoded for ") + sprite);
+                if (frames.empty()) continue;
+                const auto width = frames.front().width;
+                const auto height = frames.front().height;
+                CHECK_GT(width, 0u);
+                CHECK_GT(height, 0u);
+                CHECK_LE(width, df::sdk::wxx_detail::kMaxCanvasSide);
+                CHECK_LE(height, df::sdk::wxx_detail::kMaxCanvasSide);
+                for (const auto& frame : frames) {
+                    CHECK_EQ(frame.width, width); // one canvas per animation
+                    CHECK_EQ(frame.height, height);
+                    const auto expected = std::size_t{width} * height * 4;
+                    CHECK_EQ(frame.rgba.size(), expected);
+                    if (frame.rgba.size() != expected) continue;
+                    std::size_t opaque = 0;
+                    for (std::size_t i = 3; i < frame.rgba.size(); i += 4) {
+                        opaque += frame.rgba[i] != 0;
+                    }
+                    CHECK_GT(opaque, std::size_t{0});
+                }
+            }
+        }
+    }
+}
+
+TEST("sprite preview loader refuses missing games and malformed requests") {
+    const std::filesystem::path missing = LR"(C:\definitely-not-a-dark-forces-install)";
+    CHECK(df::sdk::loadSpritePreviewFrames(missing, "COMMANDO", 0, 0).empty());
+    CHECK(df::sdk::loadSpritePreviewFrames(kGameDirectory, "", 0, 0).empty());
+    CHECK(df::sdk::loadSpritePreviewFrames(kGameDirectory, ".WAX", 0, 0).empty());
+    CHECK(df::sdk::loadSpritePreviewFrames(kGameDirectory, "COMMANDO", 0, -1).empty());
+    CHECK(df::sdk::loadSpritePreviewFrames(kGameDirectory, "COMMANDO", 0, 32).empty());
+    CHECK(df::sdk::loadSpritePreviewFrames(kGameDirectory, "NO_SUCH_SPRITE", 0, 0).empty());
+}
+
+TEST("classic .WAX cells decode when the enhanced archive lacks the sprite") {
+    TempGame game;
+    std::vector<std::uint8_t> palette(768, 0);
+    palette[3] = 63;                       // index 1: red
+    palette[7] = 63;                       // index 2: green
+    palette[11] = 63;                      // index 3: blue
+    palette[12] = palette[13] = palette[14] = 63; // index 4: white
+    writeFile(game.dir / "sprites.gob", makeGob({{"TEST.WAX", makeWax()}}));
+    writeFile(game.dir / "dark.gob", makeGob({{"SECBASE.PAL", palette}}));
+    writeFile(game.dir / "enhanced.gob", makeGob({{"OTHER.WXX", std::vector<std::uint8_t>(8, 0)}}));
+
+    const auto frames = df::sdk::loadSpritePreviewFrames(game.dir, "TEST.WAX", 0, 0);
+    REQUIRE_EQ(frames.size(), std::size_t{1});
+    CHECK_EQ(frames[0].width, 2u);
+    CHECK_EQ(frames[0].height, 2u);
+    REQUIRE_EQ(frames[0].rgba.size(), std::size_t{16});
+    const auto pixel = [&](std::size_t index) {
+        return std::array<std::uint8_t, 4>{frames[0].rgba[index * 4], frames[0].rgba[index * 4 + 1],
+                                           frames[0].rgba[index * 4 + 2], frames[0].rgba[index * 4 + 3]};
+    };
+    CHECK(pixel(0) == (std::array<std::uint8_t, 4>{0, 255, 0, 255}));   // top-left: index 2
+    CHECK(pixel(1) == (std::array<std::uint8_t, 4>{255, 255, 255, 255})); // top-right: index 4
+    CHECK(pixel(2) == (std::array<std::uint8_t, 4>{255, 0, 0, 255}));   // bottom-left: index 1
+    CHECK(pixel(3) == (std::array<std::uint8_t, 4>{0, 0, 255, 255}));   // bottom-right: index 3
+
+    // A missing animation falls back to animation 0 (CRIX-style sprites).
+    const auto fallback = df::sdk::loadSpritePreviewFrames(game.dir, "test", 7, 0);
+    REQUIRE_EQ(fallback.size(), std::size_t{1});
+    CHECK(fallback[0].rgba == frames[0].rgba);
+
+    // Without the palette the 8-bit cells cannot be decoded at all.
+    std::error_code ignored;
+    std::filesystem::remove(game.dir / "dark.gob", ignored);
+    CHECK(df::sdk::loadSpritePreviewFrames(game.dir, "TEST.WAX", 0, 0).empty());
 }
 
 DFTEST_MAIN

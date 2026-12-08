@@ -36,13 +36,28 @@ Slot slot(std::uint8_t index) {
     value.health = static_cast<std::uint16_t>(100 + index);
     value.shields = static_cast<std::uint16_t>(index * 10);
     value.pingMs = static_cast<std::uint16_t>(index * 5);
+    value.lobbyReady = (index % 3) != 0; // every bool pattern is covered
     return value;
 }
 
 LobbyState fullLobby() {
     LobbyState lobby;
     lobby.rules = {8, true, false, true, false, 17};
+    lobby.inMatch = true;
+    lobby.levelIndex = 13;
+    lobby.difficulty = 2;
     for (std::size_t i = 0; i < kMaxPlayers; ++i) lobby.slots[i] = slot(static_cast<std::uint8_t>(i));
+    return lobby;
+}
+
+// One occupied host slot, so both the match flag and the per-slot lobby flag can
+// be located by diffing two encodings.
+LobbyState lobbyWith(bool inMatch, bool lobbyReady) {
+    LobbyState lobby;
+    lobby.rules = {};
+    lobby.inMatch = inMatch;
+    lobby.slots[kHostId] = slot(kHostId);
+    lobby.slots[kHostId].lobbyReady = lobbyReady;
     return lobby;
 }
 
@@ -103,7 +118,7 @@ std::vector<std::pair<const char*, Packet>> samples() {
         list.emplace_back(name, Packet{0x01020304u, Message{std::move(message)}});
     };
     add("DiscoveryPing", DiscoveryPing{0xDEADBEEF});
-    add("DiscoveryPong", DiscoveryPong{0x11223344, 1, 28000, 13, 8, 8, "Host Server", "Arc Hammer"});
+    add("DiscoveryPong", DiscoveryPong{0x11223344, 2, 28000, 13, 8, 8, "Host Server", "Arc Hammer", true});
     add("JoinRequest", JoinRequest{0xA1B2C3D4, ident("Alice", 2, {10, 20, 30})});
     add("JoinAccept", JoinAccept{0x55667788, 7});
     add("JoinReject", JoinReject{0x99AABBCC, "Lobby is full"});
@@ -125,6 +140,12 @@ std::vector<std::pair<const char*, Packet>> samples() {
     add("PlayerCombatEvent", PlayerCombatEvent{1, kNoPlayer, 50, true, {fixed(7), fixed(8), fixed(9)}, 8});
     add("ChatMessage", ChatMessage{6, "hello coop"});
     add("ReadyState", ReadyState{true});
+    add("SetLobbyReady", SetLobbyReady{true});
+    add("UpdateProfile", UpdateProfile{ident("Bob", 6, {7, 8, 9})});
+    add("UpdateLobbyConfig", UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
+    add("StartMatch", StartMatch{true});
+    add("ReturnToLobby", ReturnToLobby{});
+    add("JoinMatch", JoinMatch{});
     return list;
 }
 
@@ -173,7 +194,43 @@ void expectVec(const Vec3& actual, const Vec3& expected) {
     CHECK_EQ(actual.z, expected.z);
 }
 
+// Byte position of the first difference between two encodings of the same
+// message. Comparing "flag off" against "flag on" keeps the wire layout in the
+// test without hard-coding offsets that move as the protocol grows.
+std::size_t firstDifference(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+    REQUIRE_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) return i;
+    }
+    dftest::reportFailure(__FILE__, __LINE__, "encodings do not differ");
+    return a.size();
+}
+
 } // namespace
+
+// Byte offsets below assume the 11-byte packet header: magic(4) version(2)
+// kind(1) generation(4). Each hostile value must be rejected by the decoder.
+#define EXPECT_REJECT_AT(bytesValue, offset, value)                                          \
+    do {                                                                                     \
+        auto dftest_copy = (bytesValue);                                                     \
+        dftest_copy[(offset)] = (value);                                                     \
+        ++::dftest::state().checks;                                                          \
+        if (::df::net::decode(dftest_copy)) {                                                \
+            ::dftest::reportFailure(__FILE__, __LINE__,                                      \
+                "accepted byte " #offset " = " #value " in " #bytesValue);                   \
+        }                                                                                    \
+    } while (false)
+
+#define EXPECT_ACCEPT_AT(bytesValue, offset, value)                                          \
+    do {                                                                                     \
+        auto dftest_copy = (bytesValue);                                                     \
+        dftest_copy[(offset)] = (value);                                                     \
+        ++::dftest::state().checks;                                                          \
+        if (!::df::net::decode(dftest_copy)) {                                               \
+            ::dftest::reportFailure(__FILE__, __LINE__,                                      \
+                "rejected legal byte " #offset " = " #value " in " #bytesValue);             \
+        }                                                                                    \
+    } while (false)
 
 TEST("protocol constants and variant completeness") {
     CHECK_EQ(kMaxPlayers, std::size_t{8});
@@ -182,16 +239,16 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kMaxPacket, std::size_t{1536});
     CHECK_EQ(kMaxName, std::size_t{32});
     CHECK_EQ(kMaxChat, std::size_t{160});
-    CHECK_EQ(kProtocolVersion, std::uint16_t{1});
+    CHECK_EQ(kProtocolVersion, std::uint16_t{2});
     CHECK_EQ(kGamePort, std::uint16_t{27015});
     CHECK_EQ(kDiscoveryPort, std::uint16_t{27016});
     CHECK_EQ(kHostId, std::uint8_t{0});
     CHECK_EQ(kNoPlayer, std::uint8_t{255});
     CHECK_EQ(kSprites.size(), std::size_t{8});
     CHECK_EQ(kLevelNames.size(), std::size_t{14});
-    CHECK_EQ(std::variant_size_v<Message>, std::size_t{22});
+    CHECK_EQ(std::variant_size_v<Message>, std::size_t{28});
     CHECK_EQ(samples().size(), std::variant_size_v<Message>);
-    static_assert(std::variant_size_v<Message> == 22, "one sample per message variant");
+    static_assert(std::variant_size_v<Message> == 28, "one sample per message variant");
 }
 
 TEST("every message variant round-trips and re-encodes canonically") {
@@ -214,16 +271,21 @@ TEST("discovery and join messages round-trip field by field") {
     REQUIRE(ping.has_value());
     CHECK_EQ(ping->nonce, 0xDEADBEEFu);
 
-    const auto pong = roundTrip(DiscoveryPong{0x11223344, 1, 28000, 13, 8, 8, "Host Server", "Arc Hammer"});
+    const auto pong = roundTrip(DiscoveryPong{0x11223344, 2, 28000, 13, 8, 8, "Host Server", "Arc Hammer", true});
     REQUIRE(pong.has_value());
     CHECK_EQ(pong->nonce, 0x11223344u);
-    CHECK_EQ(pong->protocolVersion, 1);
+    CHECK_EQ(pong->protocolVersion, std::uint16_t{2});
     CHECK_EQ(pong->gamePort, 28000);
     CHECK_EQ(pong->levelIndex, 13);
     CHECK_EQ(pong->playerCount, 8);
     CHECK_EQ(pong->maxPlayers, 8);
     CHECK_EQ(pong->serverName, std::string("Host Server"));
     CHECK_EQ(pong->levelName, std::string("Arc Hammer"));
+    CHECK(pong->inMatch);
+
+    const auto lobbyPong = roundTrip(DiscoveryPong{7, 2, 27015, 0, 1, 8, "Lobby Host", "Secret Base", false});
+    REQUIRE(lobbyPong.has_value());
+    CHECK_FALSE(lobbyPong->inMatch);
 
     const auto request = roundTrip(JoinRequest{0xA1B2C3D4, ident("Alice", 2, {10, 20, 30})});
     REQUIRE(request.has_value());
@@ -267,14 +329,158 @@ TEST("session control messages round-trip field by field") {
     CHECK_FALSE(notReady->ready);
 }
 
+TEST("protocol v2 lobby and match control messages round-trip field by field") {
+    const auto readyOn = roundTrip(SetLobbyReady{true});
+    REQUIRE(readyOn.has_value());
+    CHECK(readyOn->ready);
+    const auto readyOff = roundTrip(SetLobbyReady{false});
+    REQUIRE(readyOff.has_value());
+    CHECK_FALSE(readyOff->ready);
+
+    const auto profile = roundTrip(UpdateProfile{ident("Boba Fett", 6, {12, 34, 56})});
+    REQUIRE(profile.has_value());
+    expectIdentity(profile->identity, ident("Boba Fett", 6, {12, 34, 56}));
+
+    const auto config = roundTrip(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
+    REQUIRE(config.has_value());
+    CHECK_EQ(config->rules, (Rules{8, true, false, true, false, 12}));
+    CHECK_EQ(config->levelIndex, 11);
+    CHECK_EQ(config->difficulty, 2);
+
+    const auto start = roundTrip(StartMatch{true});
+    REQUIRE(start.has_value());
+    CHECK(start->force);
+    const auto startSoft = roundTrip(StartMatch{false});
+    REQUIRE(startSoft.has_value());
+    CHECK_FALSE(startSoft->force);
+
+    REQUIRE(roundTrip(ReturnToLobby{}).has_value());
+    REQUIRE(roundTrip(JoinMatch{}).has_value());
+
+    // The match flag travels both ways and the per-slot lobby flag survives.
+    for (const bool inMatch : {false, true}) {
+        const auto lobby = roundTrip(lobbyWith(inMatch, !inMatch));
+        REQUIRE(lobby.has_value());
+        CHECK_EQ(lobby->inMatch, inMatch);
+        CHECK_EQ(lobby->slots[kHostId].lobbyReady, !inMatch);
+    }
+}
+
+TEST("protocol v2 fields are validated individually") {
+    const auto readyOn = encoded(SetLobbyReady{true});
+    const auto readyOff = encoded(SetLobbyReady{false});
+    const auto readyFlag = firstDifference(readyOn, readyOff);
+    EXPECT_REJECT_AT(readyOn, readyFlag, 2);
+    EXPECT_ACCEPT_AT(readyOn, readyFlag, 1);
+
+    const auto startOn = encoded(StartMatch{true});
+    const auto startOff = encoded(StartMatch{false});
+    const auto startFlag = firstDifference(startOn, startOff);
+    EXPECT_REJECT_AT(startOn, startFlag, 2);
+    EXPECT_ACCEPT_AT(startOn, startFlag, 0);
+
+    const auto pongIn = encoded(DiscoveryPong{1, 2, 28000, 3, 2, 8, "Host", "Level", true});
+    const auto pongOut = encoded(DiscoveryPong{1, 2, 28000, 3, 2, 8, "Host", "Level", false});
+    const auto pongFlag = firstDifference(pongIn, pongOut);
+    EXPECT_REJECT_AT(pongIn, pongFlag, 2);
+    EXPECT_ACCEPT_AT(pongIn, pongFlag, 0);
+
+    const auto lobbyIn = encoded(lobbyWith(true, true));
+    const auto lobbyOut = encoded(lobbyWith(false, true));
+    const auto matchFlag = firstDifference(lobbyIn, lobbyOut);
+    EXPECT_REJECT_AT(lobbyIn, matchFlag, 2);
+    EXPECT_ACCEPT_AT(lobbyIn, matchFlag, 0);
+
+    const auto lobbyReadyIn = encoded(lobbyWith(true, true));
+    const auto lobbyReadyOut = encoded(lobbyWith(true, false));
+    const auto lobbyReadyFlag = firstDifference(lobbyReadyIn, lobbyReadyOut);
+    EXPECT_REJECT_AT(lobbyReadyIn, lobbyReadyFlag, 2);
+    EXPECT_ACCEPT_AT(lobbyReadyIn, lobbyReadyFlag, 1);
+
+    const auto profile = encoded(UpdateProfile{ident("Alice", 3, {9, 8, 7})});
+    REQUIRE(profile.size() > 15);
+    auto emptyName = profile;
+    emptyName[11] = 0; // name length byte
+    CHECK_FALSE(decode(emptyName).has_value());
+    EXPECT_REJECT_AT(profile, 11, kMaxName + 1);
+    auto emptyIdentity = UpdateProfile{};
+    emptyIdentity.identity.name = "";
+    CHECK(encode({0, emptyIdentity}).empty());
+    auto badSprite = UpdateProfile{ident("Alice", 3, {9, 8, 7})};
+    badSprite.identity.sprite = static_cast<std::uint8_t>(kSprites.size());
+    CHECK(encode({0, badSprite}).empty());
+    const auto spriteOffset = firstDifference(
+        encoded(UpdateProfile{ident("Alice", 3, {9, 8, 7})}),
+        encoded(UpdateProfile{ident("Alice", 4, {9, 8, 7})}));
+    EXPECT_REJECT_AT(profile, spriteOffset, kSprites.size());
+    EXPECT_ACCEPT_AT(profile, spriteOffset, 7);
+
+    const auto config = encoded(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
+    REQUIRE_EQ(config.size(), std::size_t{19});
+    EXPECT_REJECT_AT(config, 11, 1);  // maxPlayers below 2
+    EXPECT_REJECT_AT(config, 11, 9);  // maxPlayers above 8
+    EXPECT_REJECT_AT(config, 12, 2);  // friendlyFire is a bool byte
+    EXPECT_REJECT_AT(config, 13, 2);  // doomRespawn
+    EXPECT_REJECT_AT(config, 14, 2);  // weaponStay
+    EXPECT_REJECT_AT(config, 15, 2);  // sharedKeys
+    EXPECT_REJECT_AT(config, 16, 61); // respawnDelaySec
+    EXPECT_REJECT_AT(config, 17, 14); // level index past the table
+    EXPECT_REJECT_AT(config, 18, 3);  // difficulty
+    EXPECT_ACCEPT_AT(config, 18, 2);
+    CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 14, 0}}).empty());
+    CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 0, 3}}).empty());
+}
+
+TEST("structured fuzz over protocol v2 messages stays canonical and crash free") {
+    const std::array<std::pair<const char*, Message>, 8> targets{{
+        {"DiscoveryPong", DiscoveryPong{1, 2, 28000, 3, 2, 8, "Host", "Level", true}},
+        {"LobbyState", fullLobby()},
+        {"SetLobbyReady", SetLobbyReady{true}},
+        {"UpdateProfile", UpdateProfile{ident("Fuzz", 5, {1, 2, 3})}},
+        {"UpdateLobbyConfig", UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 3, 1}},
+        {"StartMatch", StartMatch{true}},
+        {"ReturnToLobby", ReturnToLobby{}},
+        {"JoinMatch", JoinMatch{}},
+    }};
+    const std::array<std::uint8_t, 6> hostile{0x00, 0x01, 0x02, 0x7f, 0x80, 0xff};
+    for (const auto& [name, message] : targets) {
+        const auto original = encode({0x01020304u, message});
+        REQUIRE(!original.empty());
+        for (std::size_t position = 0; position < original.size(); ++position) {
+            for (const auto value : hostile) {
+                auto bytes = original;
+                bytes[position] = value;
+                ++dftest::state().checks;
+                std::optional<Packet> decoded;
+                try {
+                    decoded = decode(bytes);
+                } catch (...) {
+                    dftest::reportFailure(__FILE__, __LINE__,
+                        std::string("decode threw for fuzzed ") + name);
+                    continue;
+                }
+                if (!decoded) continue;
+                if (encode(*decoded) != bytes) {
+                    dftest::reportFailure(__FILE__, __LINE__,
+                        std::string("fuzzed ") + name + " re-encoded differently");
+                }
+            }
+        }
+    }
+}
+
 TEST("lobby state with all eight slots round-trips") {
     const auto lobby = roundTrip(fullLobby());
     REQUIRE(lobby.has_value());
     CHECK_EQ(lobby->rules, (Rules{8, true, false, true, false, 17}));
+    CHECK(lobby->inMatch);
+    CHECK_EQ(lobby->levelIndex, 13);
+    CHECK_EQ(lobby->difficulty, 2);
     for (std::size_t i = 0; i < kMaxPlayers; ++i) {
         CHECK_EQ(lobby->slots[i].occupied, true);
         CHECK_EQ(lobby->slots[i].ready, (i % 2) != 0);
         CHECK_EQ(lobby->slots[i].alive, true);
+        CHECK_EQ(lobby->slots[i].lobbyReady, (i % 3) != 0);
         CHECK_EQ(lobby->slots[i].incarnation, static_cast<std::uint32_t>(100 + i));
         CHECK_EQ(lobby->slots[i].health, static_cast<std::uint16_t>(100 + i));
         CHECK_EQ(lobby->slots[i].shields, static_cast<std::uint16_t>(i * 10));
@@ -291,6 +497,7 @@ TEST("lobby state with all eight slots round-trips") {
     const auto* emptyLobby = std::get_if<LobbyState>(&emptyDecoded->message);
     REQUIRE(emptyLobby != nullptr);
     CHECK_EQ(emptyLobby->rules.maxPlayers, 8);
+    CHECK_FALSE(emptyLobby->inMatch);
 }
 
 TEST("level and player state round-trip field by field") {
@@ -428,7 +635,8 @@ TEST("encoding rejects oversized strings, arrays and out-of-range fields") {
     CHECK(encode({0, ChatMessage{0, ""}}).empty());
     CHECK(encode({0, EnemySnapshot{1, 2, enemySnapshot(kMaxEnemies + 1).enemies}}).empty());
     CHECK(encode({0, ElevatorSync{elevatorSync(kMaxElevators + 1).elevators}}).empty());
-    CHECK(encode({0, DiscoveryPong{1, 1, 27015, 13, 1, 8, "Host", std::string(49, 'L')}}).empty());
+    CHECK(encode({0, DiscoveryPong{1, 2, 27015, 13, 1, 8, "Host", std::string(49, 'L'), false}}).empty());
+    CHECK(encode({0, DiscoveryPong{1, 2, 0, 0, 1, 8, "Host", "Level", false}}).empty()); // zero port
     CHECK(encode({0, JoinAccept{1, kHostId}}).empty());
     CHECK(encode({0, JoinAccept{1, static_cast<std::uint8_t>(kMaxPlayers)}}).empty());
     CHECK(encode({0, LevelChange{0, 1, 0, "Secret Base"}}).empty()); // generation must be non-zero
@@ -500,7 +708,11 @@ TEST("corrupted headers, kinds and trailing bytes are rejected") {
     copy[4] ^= 0x01; // protocol version
     CHECK_FALSE(decode(copy).has_value());
     copy = bytes;
-    copy[6] = 22; // one past the last variant
+    copy[4] = 1; // protocol v1 is no longer accepted
+    copy[5] = 0;
+    CHECK_FALSE(decode(copy).has_value());
+    copy = bytes;
+    copy[6] = 28; // one past the last variant
     CHECK_FALSE(decode(copy).has_value());
     copy = bytes;
     copy[6] = 255;
@@ -518,30 +730,6 @@ TEST("corrupted headers, kinds and trailing bytes are rejected") {
     const std::vector<std::uint8_t> atLimit(kMaxPacket, 0);
     CHECK_FALSE(decode(atLimit).has_value());
 }
-
-// Byte offsets below assume the 11-byte packet header: magic(4) version(2)
-// kind(1) generation(4). Each hostile value must be rejected by the decoder.
-#define EXPECT_REJECT_AT(bytesValue, offset, value)                                          \
-    do {                                                                                     \
-        auto dftest_copy = (bytesValue);                                                     \
-        dftest_copy[(offset)] = (value);                                                     \
-        ++::dftest::state().checks;                                                          \
-        if (::df::net::decode(dftest_copy)) {                                                \
-            ::dftest::reportFailure(__FILE__, __LINE__,                                      \
-                "accepted byte " #offset " = " #value " in " #bytesValue);                   \
-        }                                                                                    \
-    } while (false)
-
-#define EXPECT_ACCEPT_AT(bytesValue, offset, value)                                          \
-    do {                                                                                     \
-        auto dftest_copy = (bytesValue);                                                     \
-        dftest_copy[(offset)] = (value);                                                     \
-        ++::dftest::state().checks;                                                          \
-        if (!::df::net::decode(dftest_copy)) {                                               \
-            ::dftest::reportFailure(__FILE__, __LINE__,                                      \
-                "rejected legal byte " #offset " = " #value " in " #bytesValue);             \
-        }                                                                                    \
-    } while (false)
 
 TEST("decoder rejects out-of-range player ids, enums, bools and limits") {
     const auto player = encoded(playerState(7));
@@ -628,7 +816,7 @@ TEST("decoder rejects out-of-range player ids, enums, bools and limits") {
     CHECK_FALSE(decode(emptyName).has_value());
     EXPECT_REJECT_AT(request, 15, 40); // name longer than the packet holds
 
-    const auto pong = encoded(DiscoveryPong{1, 1, 28000, 3, 2, 8, "Host", "Level"});
+    const auto pong = encoded(DiscoveryPong{1, 2, 28000, 3, 2, 8, "Host", "Level", false});
     REQUIRE(pong.size() > 21);
     auto zeroPort = pong;
     zeroPort[17] = 0;
@@ -703,6 +891,12 @@ TEST("reliable classification matches the transport contract") {
     CHECK(reliable(PlayerCombatEvent{}));
     CHECK(reliable(ChatMessage{}));
     CHECK(reliable(ReadyState{}));
+    CHECK(reliable(SetLobbyReady{}));
+    CHECK(reliable(UpdateProfile{}));
+    CHECK(reliable(UpdateLobbyConfig{}));
+    CHECK(reliable(StartMatch{}));
+    CHECK(reliable(ReturnToLobby{}));
+    CHECK(reliable(JoinMatch{}));
 }
 
 TEST("sequence comparison uses wraparound arithmetic") {
@@ -786,9 +980,13 @@ TEST("maximum payloads stay inside the 1536 byte datagram budget") {
     CHECK_LT(elevatorBytes.size(), kMaxPacket);
     const auto chatBytes = encode({1, ChatMessage{0, std::string(kMaxChat, 'c')}});
     CHECK_LT(chatBytes.size(), kMaxPacket);
-    const auto pongBytes = encode({0, DiscoveryPong{1, 1, 27016, 13, 8, 8,
-        std::string(kMaxName, 'S'), std::string(48, 'L')}});
+    const auto pongBytes = encode({0, DiscoveryPong{1, 2, 27016, 13, 8, 8,
+        std::string(kMaxName, 'S'), std::string(48, 'L'), true}});
     CHECK_LT(pongBytes.size(), kMaxPacket);
+    const auto profileBytes = encode({1, UpdateProfile{ident(std::string(kMaxName, 'P'))}});
+    CHECK_LT(profileBytes.size(), kMaxPacket);
+    const auto configBytes = encode({1, UpdateLobbyConfig{Rules{}, 13, 2}});
+    CHECK_LT(configBytes.size(), kMaxPacket);
 }
 
 DFTEST_MAIN
