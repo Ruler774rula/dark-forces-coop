@@ -70,6 +70,12 @@ public:
         value(v.occupied);
         if (v.occupied) (*this)(v.ready, v.alive, v.lobbyReady, v.identity, v.incarnation, v.health, v.shields, v.pingMs);
     }
+    void value(MapRef& v) {
+        string(v.name, kMaxMapName);
+        if (!ok || v.name.empty()) return;
+        (*this)(v.size, v.hash);
+        ok &= validMapName(v.name) && v.size != 0;
+    }
     void value(ElevatorState& v) { (*this)(v.id, v.height, v.state); }
     void value(EnemyState& v) { (*this)(v.enemyNetId, v.pos, v.yaw, v.sectorId, v.animState, v.frame, v.hp, v.flags); }
 
@@ -149,14 +155,17 @@ void fields(Archive<R>& a, T& m) {
     } else if constexpr (std::same_as<T, Disconnect> || std::same_as<T, Kick>) {
         a.string(m.reason, kMaxChat);
     } else if constexpr (std::same_as<T, LobbyState>) {
-        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty);
+        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty, m.map);
         std::size_t occupied{};
         for (const auto& slot : m.slots) occupied += slot.occupied;
-        a.ok &= occupied <= m.rules.maxPlayers && m.levelIndex <= kLastLevel && m.difficulty <= 2;
+        a.ok &= occupied <= m.rules.maxPlayers && m.levelIndex <= kLastLevel && m.difficulty <= 2 &&
+            (!m.map.custom() || m.levelIndex == 0);
     } else if constexpr (std::same_as<T, LevelChange>) {
         a(m.levelIndex, m.difficulty, m.sessionGeneration);
         a.string(m.levelName, 48);
-        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && m.sessionGeneration != 0;
+        a(m.map);
+        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && m.sessionGeneration != 0 &&
+            (!m.map.custom() || m.levelIndex == 0);
     } else if constexpr (std::same_as<T, PlayerState>) {
         a.player(m.playerId);
         a(m.seq, m.timestampMs, m.incarnation, m.pos, m.vel, m.yaw, m.pitch, m.sectorId, m.weaponId,
@@ -197,8 +206,8 @@ void fields(Archive<R>& a, T& m) {
     } else if constexpr (std::same_as<T, UpdateProfile>) {
         a(m.identity);
     } else if constexpr (std::same_as<T, UpdateLobbyConfig>) {
-        a(m.rules, m.levelIndex, m.difficulty);
-        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2;
+        a(m.rules, m.levelIndex, m.difficulty, m.map);
+        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && (!m.map.custom() || m.levelIndex == 0);
     } else if constexpr (std::same_as<T, StartMatch>) {
         a(m.force);
     }
@@ -238,6 +247,19 @@ bool validUtf8(std::string_view text) {
         }
     }
     return remaining == 0;
+}
+
+bool validMapName(std::string_view name) {
+    if (name.empty() || name.size() > kMaxMapName || name.front() == ' ' || name.front() == '.' ||
+        name.back() == ' ' || name.back() == '.') return false;
+    for (const unsigned char c : name) {
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && std::string_view(" _-.()'!&+,").find(static_cast<char>(c)) == std::string_view::npos) return false;
+    }
+    std::string stem(name.substr(0, name.find('.')));
+    for (auto& c : stem) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return false;
+    return !(stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '0' && stem[3] <= '9');
 }
 
 std::vector<std::uint8_t> encode(const Packet& packet) {

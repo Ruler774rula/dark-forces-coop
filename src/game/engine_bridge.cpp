@@ -58,6 +58,11 @@ constexpr std::uint32_t kInputRespawn = 0x840; // the bits PlayerTask checks whi
 constexpr std::int32_t kProjectileTypes = 19, kEffectTypes = 18;
 constexpr std::uint32_t kExplosionPosRva = 0x55E6B8; // no AoB: exact build only
 constexpr std::uint32_t kMenuOpenPanelRva = 0x177920; // exact build helper for opening panel [3]
+// Custom mission support; RVAs of the analysed build only (see docs/engine-map.md).
+constexpr std::uintptr_t kGobSlotsRva = 0x55E3D0, kFilePathBufferRva = 0x55E410, kModLoadedRva = 0x55F119,
+                         kOpenGobRva = 0x08EF20, kLoadLevelListRva = 0x07F8B0, kEngineFreeRva = 0x156B50,
+                         kRefreshSoundsRva = 0x0DB6A0;
+constexpr std::uintptr_t kLevelArrayRvas[] = {0x707920, 0x707928, 0x707930};
 constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
 constexpr char kMenuItemName[] = "df_coop_mp";
 constexpr char kMenuItemLabel[] = "Multijugador";
@@ -449,6 +454,7 @@ public:
         LocalPlayerSnapshot s;
         s.loading = loading_;
         s.levelInstance = levelInstance_;
+        s.mapId = mapId_;
         if (installed_.empty()) return s;
         s.inMainMenu = g_.inTitle && *g_.inTitle && *g_.gameMode != 1;
         s.levelIndex = static_cast<std::uint8_t>(std::clamp(*g_.levelIndex - 1, 0, int(net::kLevelNames.size()) - 1));
@@ -474,6 +480,91 @@ public:
         p.animState = dead ? AnimDead : firing ? AnimShoot : (input & (1u << sdk::InputBit::kCrouch)) ? AnimCrouch :
             moving ? AnimWalk : AnimIdle;
         return s;
+    }
+
+    // ---- custom missions ----------------------------------------------------
+    // What "-u<file>.gob" does at start-up, done from the menu: put the archive in search
+    // slot 0 (it overrides every shipped one) and read the level list again.
+    bool selectMap(const std::string& id, const std::filesystem::path& gob) override {
+        if (id == mapId_) return true;
+        // Same conditions as a menu launch: main thread, game thread parked in the title loop.
+        if (installed_.empty() || loading_ || !exactBuild_ || !menuLaunchReady_ || mainThread_ != GetCurrentThreadId() ||
+            !*g_.inTitle || *g_.gameMode == 1 || *g_.menuStartLevel > 0) return false;
+
+        auto at = [&](std::uintptr_t rva) { return base_ + rva; };
+        auto*& slot = *reinterpret_cast<GobArchive**>(at(kGobSlotsRva));
+        auto& modFlag = *reinterpret_cast<std::uint8_t*>(at(kModLoadedRva));
+
+        GobArchive* archive{};
+        if (!id.empty()) {
+            std::string path;
+            try {
+                path = gob.string(); // the engine opens it with fopen
+            } catch (const std::exception&) {
+                return false;
+            }
+            auto* buffer = reinterpret_cast<char*>(at(kFilePathBufferRva));
+            if (path.empty() || path.size() >= MAX_PATH) return false;
+            std::memcpy(buffer, path.c_str(), path.size() + 1);
+            archive = reinterpret_cast<GobArchive* (*)(void*)>(at(kOpenGobRva))(nullptr);
+            if (!archive) {
+                Logger::instance().write(LogLevel::error, "The game could not open the map: " + path);
+                return false;
+            }
+        }
+
+        if (mapId_.empty()) { // keep whatever -u mounted, to put it back later
+            startupArchive_ = slot;
+            startupModFlag_ = modFlag;
+        } else {
+            freeArchive(slot);
+        }
+        slot = archive ? archive : startupArchive_;
+        modFlag = archive ? 1 : startupModFlag_;
+        mapId_ = id;
+        // Cached sounds remember their archive slot (">GOB0FILE12>"): look them all up again, as
+        // the engine does after changing archives, or the next one played reads a freed archive.
+        reinterpret_cast<void (*)()>(at(kRefreshSoundsRva))();
+        reloadLevelList();
+        Logger::instance().write(LogLevel::info, id.empty() ? std::string("Campaign restored")
+            : "Custom map mounted, levels: " + std::to_string(*g_.levelCount));
+        return true;
+    }
+
+    struct GobArchive { // as built by the engine's GOB reader
+        void* data;
+        std::size_t size;
+        void* stream;
+        std::uint32_t count;
+        void* directory;
+    };
+
+    void engineFree(void* memory) const {
+        if (memory) reinterpret_cast<void (*)(void*, const char*, int)>(base_ + kEngineFreeRva)(memory, "df_coop", 0);
+    }
+
+    void freeArchive(GobArchive* archive) const {
+        if (!archive) return;
+        engineFree(archive->directory);
+        engineFree(archive->data);
+        if (archive->stream) {
+            // First virtual: deleting destructor.
+            (**reinterpret_cast<void (***)(void*, int)>(archive->stream))(archive->stream, 1);
+        }
+        engineFree(archive);
+    }
+
+    void reloadLevelList() const {
+        const int count = *g_.levelCount;
+        for (const auto rva : kLevelArrayRvas) {
+            auto**& array = *reinterpret_cast<void***>(base_ + rva);
+            if (!array) continue;
+            for (int i = 0; i < count; ++i) engineFree(array[i]);
+            engineFree(array);
+            array = nullptr;
+        }
+        *g_.levelCount = 0;
+        reinterpret_cast<std::uint8_t (*)(std::uint64_t)>(base_ + kLoadLevelListRva)(0);
     }
 
     std::vector<EngineEvent> drainLocalEvents() override { return std::exchange(events_, {}); }
@@ -1778,6 +1869,9 @@ private:
     std::mutex callbackMutex_;
     std::function<void()> openMultiplayer_;
     bool skipsArmed_{}, startingKit_{};
+    std::string mapId_;
+    GobArchive* startupArchive_{};
+    std::uint8_t startupModFlag_{};
     std::uint8_t savedSkipBriefing_{}, savedCutscenes_{};
     int suppress_{};
     std::optional<net::Rules> rules_;

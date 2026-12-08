@@ -31,6 +31,7 @@ Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Fo
   - **Unirse a partida:** Explorador LAN con descubrimiento automático (UDP `27016`), estado en vivo (**`EN SALA`** / **`EN PARTIDA`**), ping, conexión directa por **IPv4 manual** (`27015` por defecto) y **unión en caliente (drop-in)** si la partida ya ha empezado.
   - **Sala Lobby con Previsualización HD en vivo:** Reaprovecha las fuentes nativas de `DarkEX.kpf`, los iconos nativos de dificultad y los **sprites HD `.wxx` reales de `enhanced.gob`** (con fallback `.WAX`) para previsualizar, rotar 360°, animar (*Quieto / Caminar / Disparar*) y tintar en tiempo real los 8 personajes (`Comando`, `Crix Madine`, `Boba Fett`, `Soldado de asalto`, `Oficial imperial`, `Ree-Yees`, `Bossk`, `Guardia gamorreano`).
   - **Arranque sincronizado desde el Lobby:** Cuando los invitados pulsan **`¡ESTOY LISTO!`** y el Host pulsa **`EMPEZAR PARTIDA`**, todos entran directamente en la misión seleccionada desde el menú principal (sin pasar manualmente por single-player).
+- **Mapas personalizados (`.gob`) desde la sala:** el anfitrión los elige en el mismo desplegable que las misiones; quien no lo tenga ve **`Descargar mapa`** y lo recibe del anfitrión. No hace falta el parámetro `-u` de Steam (ver [Mapas personalizados](#mapas-personalizados)).
 - **Chat en Sala y Chat In-Game discreto (`T` / `Y`):**
   - En partida, aparece en la esquina inferior izquierda (justo encima del indicador de salud/escudos) y se atenúa automáticamente tras unos segundos.
   - Pulsa **`T`** o **`Y`** para escribir (el teclado queda aislado del juego mientras escribes), **`Enter`** para enviar y **`Esc`** para cancelar.
@@ -42,7 +43,7 @@ Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Fo
 
 ## Instalación rápida (Steam)
 
-1. Copia **`dxgi.dll`** y **`df_coop.dll`** (desde `dist/dark-forces-coop-v0.1.0-win64.zip` o `build/`) en la carpeta del juego:
+1. Copia **`dxgi.dll`** y **`df_coop.dll`** (desde `dist/dark-forces-coop-v0.2.0-win64.zip` o `build/`) en la carpeta del juego:
    ```text
    ...\SteamLibrary\steamapps\common\STAR WARS Dark Forces Remaster\
    ```
@@ -52,11 +53,29 @@ Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Fo
 
 ---
 
+## Mapas personalizados
+
+1. Copia el `.gob` en la carpeta `df_maps\` dentro de la carpeta del juego (créala si no existe; también se detectan los `.gob` sueltos junto al ejecutable).
+2. Crea una sala y elige el mapa en el desplegable de misión, bajo **MAPAS PERSONALIZADOS**.
+3. Los invitados sin ese mapa pulsan **`Descargar mapa`**. Se guarda en su `df_maps\` y no pueden marcarse listos hasta tenerlo.
+
+Notas:
+
+- Solo se juega el **primer nivel** de cada `.gob`; al completarlo todos vuelven a la sala.
+- Los mapas se comparan por contenido (SHA-256), no por nombre. Una descarga nunca sobrescribe otro archivo. Máximo 64 MiB.
+- La descarga usa **TCP** en el mismo número de puerto que la partida (`27015` por defecto). Permítelo en el cortafuegos; para jugar por Internet sin VPN hay que abrir ese puerto en TCP además de UDP.
+- Descarga mapas solo de anfitriones en quienes confíes.
+- Solo funciona con la versión del juego analizada.
+
+---
+
 ## Probar en solitario con bots (`coop_bot.exe`)
 
 ```powershell
 # Conecta 7 compañeros simulados que se marcan LISTO en el Lobby y te acompañan en partida:
 .\build\coop_bot.exe --mode client --host 127.0.0.1 --port 27015 --count 7 --pattern follow --name Rebel
+# Anfitrión de pruebas que ofrece un mapa personalizado:
+.\build\coop_bot.exe --mode host --port 27015 --lobby --start-when-ready 2 --map C:\ruta\mapa.gob
 ```
 
 ---
@@ -79,7 +98,7 @@ ctest --test-dir build --output-on-failure
 - `re/` — Scripts reproducibles de Ghidra y verificador de patrones AoB.
 - `src/sdk/` — Estructuras, offsets del Jedi Engine (`df_types.h`, `df_offsets.h`), menú nativo (`df_menu_offsets.h`) y decodificador HD `.wxx` (`wxx_decoder.h`).
 - `src/proxy/` — Proxy `dxgi.dll` con los 20 exports de sistema.
-- `src/net/` — Protocolo binario v2, transporte UDP fiable/no-fiable, descubrimiento LAN y sesión de 8 jugadores (Lobby + In-Match + Drop-In).
+- `src/net/` — Protocolo binario v3 (incompatible con compilaciones anteriores), transporte UDP fiable/no-fiable, descarga de mapas por TCP, descubrimiento LAN y sesión de 8 jugadores (Lobby + In-Match + Drop-In).
 - `src/game/` — `EngineBridge` (16 hooks Jedi + menú nativo + arranque desde menú), `CoopManager` e interpolación.
 - `src/ui/` — Cargador de assets nativos de `DarkEX.kpf`/`.gob` (`game_assets.cpp`), pantallas de Multijugador/Explorador/Lobby, chat en esquina (`T`/`Y`) y menú `F9` (`overlay.cpp`).
 - `src/bot/` — Cliente/host de pruebas `coop_bot.exe`.

@@ -1,6 +1,7 @@
 #include "game/coop_manager.h"
 
 #include "common/logger.h"
+#include "common/map_library.h"
 
 #include <algorithm>
 #include <type_traits>
@@ -116,6 +117,8 @@ void CoopManager::tick(std::uint64_t nowMs) {
     if (!view_.connected() || !view_.lobby.inMatch || view_.level.sessionGeneration == 0) {
         if (wasInMatch && view_.connected() && connected_) returnToMainMenu(engine_);
         if (connected_ || generation_ != 0) shutdown();
+        // Leave single player with the campaign once the custom match is over.
+        if (!local_.mapId.empty() && local_.inMainMenu && !local_.loading) engine_.selectMap({}, {});
         (void)engine_.drainLocalEvents();
         wasLoaded_ = local_.loaded;
         lastLevelInstance_ = local_.levelInstance;
@@ -177,8 +180,14 @@ bool CoopManager::submit(net::Message message) {
 
 bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     const auto& desired = view_.level;
+    const auto desiredMap = mapId(desired.map);
     const bool sameLevel = local_.loaded && local_.levelIndex == desired.levelIndex &&
-                           local_.difficulty == desired.difficulty;
+                           local_.difficulty == desired.difficulty && local_.mapId == desiredMap;
+    // A custom mission has no next one: finishing it takes everybody back to the lobby.
+    if (hosting && desired.map.custom() && sameLevel && ready_ && local_.missionComplete) {
+        session_.returnToLobby();
+        return false;
+    }
     if (ready_ && (!sameLevel || worldReplaced || local_.loading)) {
         clearWorld(local_.loaded && wasLoaded_ && !worldReplaced && !local_.loading);
         submit(net::ReadyState{false});
@@ -191,12 +200,31 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     if (campaignTransition_) {
         if (local_.loaded && !local_.loading) {
             const auto idx = local_.levelIndex;
-            if (idx < net::kLevelNames.size()) {
+            if (desired.map.custom()) {
+                submit(net::LevelChange{0, local_.difficulty, generation_, desired.map.name, desired.map});
+            } else if (idx < net::kLevelNames.size()) {
                 submit(net::LevelChange{idx, local_.difficulty, generation_, net::kLevelNames[idx]});
             }
         }
         // Keep processing reliability on the session thread while Jedi changes the level.
         return false;
+    }
+
+    // The archive can only be swapped from the main menu.
+    if (!ready_ && local_.mapId != desiredMap) {
+        waitingForLoad_ = false;
+        if (local_.loading || now_ < nextLoad_) return true;
+        if (local_.loaded) {
+            returnToMainMenu(engine_);
+            nextLoad_ = now_ + 3000;
+        } else if (local_.inMainMenu) {
+            std::optional<std::filesystem::path> path;
+            if (desired.map.custom() && mapResolver_) path = mapResolver_(desired.map);
+            const bool selected = desired.map.custom() ? path && engine_.selectMap(desiredMap, *path)
+                                                       : engine_.selectMap({}, {});
+            if (!selected) nextLoad_ = now_ + 3000;
+        }
+        return true;
     }
 
     if (waitingForLoad_) {

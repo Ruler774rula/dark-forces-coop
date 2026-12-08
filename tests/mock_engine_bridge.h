@@ -59,6 +59,7 @@ struct MockEngine final : df::game::IEngineBridge {
     std::function<void()> openMultiplayer;
     unsigned openMultiplayerInstalls{};
     unsigned menuReturns{};
+    std::vector<std::string> mapSelections;
 
     bool installHooks() override {
         ++installs;
@@ -71,10 +72,19 @@ struct MockEngine final : df::game::IEngineBridge {
         return std::exchange(captured, {});
     }
 
+    // Like the engine: an archive can only be swapped from the main menu.
+    bool selectMap(const std::string& id, const std::filesystem::path&) override {
+        if (snapshot.loaded) return false;
+        snapshot.mapId = id;
+        mapSelections.push_back(id);
+        return true;
+    }
+
     bool loadLevel(std::uint8_t index, std::uint8_t difficulty) override {
         ++loads;
         if (!loadSucceeds) return false;
         snapshot.loaded = true;
+        snapshot.inMainMenu = false;
         snapshot.loading = false;
         snapshot.levelIndex = index;
         snapshot.difficulty = difficulty;

@@ -820,4 +820,49 @@ TEST("the bridge exposes the main menu state and the multiplayer callback") {
     CHECK_FALSE(rig.hostManager->local().loaded);
 }
 
+TEST("a custom map is mounted from the menu on every peer, then the campaign returns") {
+    Rig rig;
+    rig.start(identity("Host"));
+    auto& client = rig.addClient(identity("C1"), 10 * one);
+    const auto resolve = [](const MapRef&) { return std::optional<std::filesystem::path>("map.gob"); };
+    rig.hostManager->setMapResolver(resolve);
+    rig.clientManagers[0]->setMapResolver(resolve);
+    for (auto* engine : {&rig.hostEngine, &client}) engine->abortToMainMenu();
+    rig.drive(1300);
+
+    MapRef map{"WPLANT", 1234, {}};
+    map.hash[0] = 0xab;
+    rig.host->session->updateLobbyConfig(Rules{}, 0, 1, map);
+    rig.drive(400);
+    CHECK(client.mapSelections.empty()); // nothing is touched while in the lobby
+    rig.startMatch();
+
+    const auto id = std::string("ab") + std::string(62, '0');
+    for (auto* engine : {&rig.hostEngine, &client}) {
+        CHECK(engine->snapshot.loaded);
+        CHECK_EQ(engine->snapshot.mapId, id);
+        CHECK_EQ(engine->loads, 1u);
+    }
+
+    rig.host->session->returnToLobby();
+    rig.drive(900);
+    CHECK(rig.hostEngine.snapshot.mapId.empty());
+    CHECK(client.snapshot.mapId.empty());
+}
+
+TEST("a peer without the lobby map does not load another level instead") {
+    Rig rig;
+    rig.start(identity("Host"));
+    auto& client = rig.addClient(identity("C1"), 10 * one);
+    rig.hostManager->setMapResolver([](const MapRef&) { return std::optional<std::filesystem::path>("map.gob"); });
+    for (auto* engine : {&rig.hostEngine, &client}) engine->abortToMainMenu();
+    rig.drive(1300);
+    rig.host->session->updateLobbyConfig(Rules{}, 0, 1, MapRef{"WPLANT", 1234, {}});
+    rig.drive(400);
+    rig.startMatch();
+    CHECK(rig.hostEngine.snapshot.loaded);
+    CHECK_FALSE(client.snapshot.loaded);
+    CHECK_EQ(client.loads, 0u);
+}
+
 DFTEST_MAIN

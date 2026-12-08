@@ -1,5 +1,7 @@
 #include "common/logger.h"
+#include "common/map_library.h"
 #include "game/coop_manager.h"
+#include "net/map_transfer.h"
 #include "ui/overlay.h"
 
 #include <windows.h>
@@ -36,8 +38,11 @@ void bindMultiplayer(Bridge& engine, df::ui::Overlay& overlay) {
 
 struct Runtime {
     explicit Runtime(const std::filesystem::path& directory)
-        : bridge(df::game::makeEngineBridge(&gameFrame, this)), manager(session, *bridge),
-          overlay(session, manager, *bridge, directory / L"df_coop.ini") {}
+        : maps(directory), bridge(df::game::makeEngineBridge(&gameFrame, this)), manager(session, *bridge),
+          overlay(session, manager, *bridge, maps, directory / L"df_coop.ini") {
+        maps.refresh();
+        manager.setMapResolver([this](const df::net::MapRef& map) { return maps.find(map); });
+    }
 
     static void gameFrame(void* context) {
         auto& self = *static_cast<Runtime*>(context);
@@ -54,7 +59,9 @@ struct Runtime {
         self.manager.tick(df::net::monotonicMilliseconds());
     }
 
+    df::MapLibrary maps;
     df::net::CoopSession session;
+    df::net::MapServer mapServer{session, maps};
     std::unique_ptr<df::game::IEngineBridge> bridge;
     df::game::CoopManager manager;
     df::ui::Overlay overlay;

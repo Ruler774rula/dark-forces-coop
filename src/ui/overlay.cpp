@@ -3,8 +3,10 @@
 
 #include "common/config.h"
 #include "common/logger.h"
+#include "common/map_library.h"
 #include "common/thread_queue.h"
 #include "game/coop_manager.h"
+#include "net/map_transfer.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -73,6 +75,10 @@ template<class Snapshot>
 bool inMainMenu(const Snapshot& local) {
     if constexpr (requires { local.inMainMenu; }) return local.inMainMenu;
     return !local.loaded && !local.loading;
+}
+
+std::string missionTitle(std::uint8_t index, const net::MapRef& map) {
+    return map.custom() ? "Mapa: " + map.name : std::string(kMissions[index]);
 }
 
 ImTextureID textureId(const GameTexture& texture) {
@@ -196,8 +202,9 @@ void theme() {
 class Overlay::Impl {
 public:
     Impl(net::CoopSession& session, game::CoopManager& manager, const game::IEngineBridge& engine,
-         std::filesystem::path configPath)
-        : session_(session), manager_(manager), engine_(engine), configPath_(std::move(configPath)),
+         MapLibrary& maps, std::filesystem::path configPath)
+        : maps_(maps), downloader_(maps), session_(session), manager_(manager), engine_(engine),
+          configPath_(std::move(configPath)),
           config_(Config::load(configPath_)) {
         std::snprintf(name_, sizeof(name_), "%s", config_.identity.name.c_str());
         std::snprintf(address_, sizeof(address_), "%s", config_.lastIp.c_str());
@@ -674,6 +681,28 @@ private:
                     pendingCapturePath_ = path;
                     captureFrames_ = 2;
                 }
+            } else if (verb == "map") {
+                std::string name;
+                std::getline(ss >> std::ws, name);
+                maps_.refresh();
+                const auto view = session_.view();
+                for (const auto& entry : maps_.list()) {
+                    if (entry.ref.name == name) session_.updateLobbyConfig(view.lobby.rules, 0, view.lobby.difficulty, entry.ref);
+                }
+            } else if (verb == "join") {
+                int port = joinPort_;
+                ss >> port;
+                readProfile();
+                if (const auto target = net::resolveEndpoint("127.0.0.1", static_cast<std::uint16_t>(port));
+                    target && session_.join(*target, config_.identity)) {
+                    session_.startWorker();
+                    setScreen(OverlayScreen::Lobby);
+                }
+            } else if (verb == "download") {
+                const auto view = session_.view();
+                downloader_.start(view.server, view.lobby.map);
+            } else if (verb == "ready") {
+                session_.setLobbyReady(true);
             } else if (verb == "startmatch") {
                 session_.startMatch(true);
             } else if (verb == "retlobby") {
@@ -837,7 +866,7 @@ private:
                 screen = OverlayScreen::Lobby;
                 forceStart_ = false;
             } else if (view.matchJoined && view.lobby.inMatch && !wasMatchJoined_ && wasConnected_ &&
-                       screen == OverlayScreen::Lobby) {
+                       screen == OverlayScreen::Lobby && hasMap(view.level.map)) {
                 screen = OverlayScreen::None;
             }
             wasConnected_ = true;
@@ -1280,23 +1309,26 @@ private:
             ImGui::TextDisabled("Hospeda una sala o únete a una para ver jugadores y chat.");
             return;
         }
-        ImGui::TextColored(kAmber, "Misión %u · %s", unsigned(view.level.levelIndex) + 1, kMissions[view.level.levelIndex]);
+        ImGui::TextColored(kAmber, "%s", missionTitle(view.level.levelIndex, view.level.map).c_str());
         if (local.loaded && local.missionComplete) {
             ImGui::SameLine();
             ImGui::TextColored(kCyan, "OBJETIVOS COMPLETADOS");
         }
         if (host) {
-            if (selectedMap_ < 0 || selectedMap_ >= static_cast<int>(net::kLevelNames.size())) {
-                selectedMap_ = static_cast<int>(view.level.levelIndex);
+            if (selectedEpoch_ != view.level.sessionGeneration) {
+                selectedEpoch_ = view.level.sessionGeneration;
+                selectedLevel_ = view.level.levelIndex;
+                selectedCustom_ = view.level.map;
             }
             ImGui::SetNextItemWidth(220.0f);
-            ImGui::Combo("##map-select", &selectedMap_, kMissions.data(), static_cast<int>(kMissions.size()));
+            missionCombo("##map-select", selectedLevel_, selectedCustom_);
             ImGui::SameLine();
             if (ImGui::SmallButton("Cambiar mapa")) {
-                session_.changeLevel(static_cast<std::uint8_t>(selectedMap_), view.level.difficulty);
+                session_.changeLevel(selectedLevel_, view.level.difficulty, selectedCustom_);
             }
             ImGui::SameLine();
-            const bool hasNext = static_cast<std::size_t>(view.level.levelIndex) + 1 < net::kLevelNames.size();
+            const bool hasNext = !view.level.map.custom() &&
+                static_cast<std::size_t>(view.level.levelIndex) + 1 < net::kLevelNames.size();
             ImGui::BeginDisabled(!hasNext);
             if (local.loaded && local.missionComplete) {
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.36f, 0.08f, 1.0f});
@@ -1304,13 +1336,14 @@ private:
             }
             if (ImGui::SmallButton("Siguiente misión >>") && hasNext) {
                 const auto nextIdx = static_cast<std::uint8_t>(view.level.levelIndex + 1);
-                selectedMap_ = nextIdx;
                 session_.changeLevel(nextIdx, view.level.difficulty);
             }
             if (local.loaded && local.missionComplete) ImGui::PopStyleColor(2);
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::SmallButton("Sincronizar misión")) session_.changeLevel(view.level.levelIndex, view.level.difficulty);
+            if (ImGui::SmallButton("Sincronizar misión")) {
+                session_.changeLevel(view.level.levelIndex, view.level.difficulty, view.level.map);
+            }
         } else {
             ImGui::SameLine();
             if (ImGui::SmallButton("Salir de la sala")) session_.disconnect();
@@ -1640,7 +1673,11 @@ private:
                 ImGui::TextUnformatted(game.info.serverName.c_str());
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
+                if (game.info.levelName == net::kLevelNames[game.info.levelIndex]) {
+                    ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
+                } else {
+                    ImGui::Text("Mapa: %s", game.info.levelName.c_str());
+                }
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::Text("%u / %u", unsigned(game.info.playerCount), unsigned(game.info.maxPlayers));
@@ -2027,14 +2064,83 @@ private:
         }
     }
 
+    bool hasMap(const net::MapRef& map) const { return !map.custom() || maps_.find(map).has_value(); }
+
+    void scanMaps() {
+        const auto now = net::monotonicMilliseconds();
+        if (now < nextMapScan_) return;
+        nextMapScan_ = now + 3000;
+        maps_.refresh(); // only new or changed files are read again
+    }
+
+    // Campaign missions followed by the custom maps found on this PC.
+    bool missionCombo(const char* id, std::uint8_t& level, net::MapRef& map) {
+        scanMaps();
+        bool changed = false;
+        if (!ImGui::BeginCombo(id, missionTitle(level, map).c_str(), ImGuiComboFlags_HeightLarge)) return false;
+        const auto custom = maps_.list();
+        if (!custom.empty()) {
+            ImGui::TextColored(kAmber, "MAPAS PERSONALIZADOS");
+            for (std::size_t i = 0; i < custom.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Selectable(custom[i].ref.name.c_str(), map.hash == custom[i].ref.hash && map.custom())) {
+                    level = 0;
+                    map = custom[i].ref;
+                    changed = true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::Separator();
+        }
+        ImGui::TextColored(kAmber, "CAMPAÑA");
+        for (std::size_t i = 0; i < kMissions.size(); ++i) {
+            if (ImGui::Selectable(kMissions[i], !map.custom() && level == i)) {
+                level = static_cast<std::uint8_t>(i);
+                map = {};
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+        return changed;
+    }
+
+    // Shown to a player who does not have the lobby's map yet.
+    void mapDownload(const net::SessionView& view, const GameAssets& assets) {
+        const auto& map = view.lobby.map;
+        if (!map.custom()) return;
+        scanMaps();
+        if (hasMap(map)) {
+            ImGui::TextColored(kGreen, "Tienes este mapa");
+            return;
+        }
+        const auto status = downloader_.status();
+        const bool current = status.map == map;
+        ImGui::TextColored(kAmber, "No tienes este mapa");
+        if (current && status.state == net::MapDownloader::State::downloading) {
+            char text[48];
+            std::snprintf(text, sizeof text, "%.1f / %.1f MB", status.received / 1048576.0, map.size / 1048576.0);
+            ImGui::ProgressBar(float(status.received) / float(map.size), {-1, 0}, text);
+            return;
+        }
+        if (current && status.state == net::MapDownloader::State::failed) {
+            ImGui::PushTextWrapPos();
+            ImGui::TextColored(kAmber, "%s", status.error.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        char label[64];
+        std::snprintf(label, sizeof label, "Descargar mapa (%.1f MB)", map.size / 1048576.0);
+        if (nativeActionButton(label, assets, {-1, 36}, true)) downloader_.start(view.server, map);
+    }
+
     void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
         groupTitle("MISIÓN", &assets);
-        auto mission = static_cast<int>(view.lobby.levelIndex);
+        auto mission = view.lobby.levelIndex;
+        auto map = view.lobby.map;
         auto difficulty = static_cast<int>(view.lobby.difficulty);
         auto rules = view.lobby.rules;
         ImGui::BeginDisabled(!host || view.lobby.inMatch);
         ImGui::SetNextItemWidth(-1);
-        bool changed = ImGui::Combo("##misión", &mission, kMissions.data(), static_cast<int>(kMissions.size()));
+        bool changed = missionCombo("##misión", mission, map);
         const auto& icon = assets.difficulty[difficulty];
         if (icon.view) {
             ImGui::Image(textureId(icon), {34, 34 * float(icon.height) / float(icon.width)});
@@ -2043,6 +2149,7 @@ private:
         ImGui::SetNextItemWidth(-1);
         changed |= ImGui::Combo("##dificultad", &difficulty, kDifficulty.data(), static_cast<int>(kDifficulty.size()));
         ImGui::EndDisabled();
+        if (!host) mapDownload(view, assets);
         if (nativeActionButton("Ajustes de sala", assets, {-1, 36}, false) || std::exchange(openSettingsPopup_, false)) {
             ImGui::OpenPopup("Ajustes de sala");
         }
@@ -2127,7 +2234,7 @@ private:
         ImGui::PopStyleColor();
         ImGui::PopStyleVar(2);
         if (changed && host && !view.lobby.inMatch) {
-            session_.updateLobbyConfig(rules, static_cast<std::uint8_t>(mission), static_cast<std::uint8_t>(difficulty));
+            session_.updateLobbyConfig(rules, mission, static_cast<std::uint8_t>(difficulty), map);
             if (config_.rules != rules) {
                 config_.rules = rules;
                 saved();
@@ -2168,11 +2275,14 @@ private:
         ImGui::PopStyleColor();
         ImGui::Dummy({0, 6});
         if (view.lobby.inMatch) {
-            ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s", kMissions[view.lobby.levelIndex]);
+            ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s",
+                               missionTitle(view.lobby.levelIndex, view.lobby.map).c_str());
+            ImGui::BeginDisabled(!hasMap(view.lobby.map));
             if (nativeActionButton(view.matchJoined ? "Continuar partida" : "Unirse a la partida", assets, {245, 42}, true)) {
                 if (view.matchJoined) setScreen(OverlayScreen::None);
                 else session_.joinMatch();
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
         } else if (host) {
             const auto ready = 1 + std::count_if(view.lobby.slots.begin() + 1, view.lobby.slots.end(),
@@ -2189,9 +2299,11 @@ private:
             ImGui::EndDisabled();
             ImGui::SameLine();
         } else {
+            ImGui::BeginDisabled(!ownSlot.lobbyReady && !hasMap(view.lobby.map));
             if (nativeActionButton(ownSlot.lobbyReady ? "Cancelar listo" : "¡Estoy listo!", assets, {214, 42}, true)) {
                 session_.setLobbyReady(!ownSlot.lobbyReady);
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
         }
         if (nativeActionButton(host ? "Cerrar sala" : "Salir de la sala", assets, {188, 42}, false)) {
@@ -2608,6 +2720,9 @@ private:
     void* sdlGrabWindow_{};
     std::atomic<int> sdlWantRelative_{0}, sdlWantGrab_{0}, sdlWantCursor_{1};
     bool sdlLastVisible_{false};
+    MapLibrary& maps_;
+    net::MapDownloader downloader_;
+    std::uint64_t nextMapScan_{};
     net::CoopSession& session_;
     game::CoopManager& manager_;
     const game::IEngineBridge& engine_;
@@ -2643,7 +2758,10 @@ private:
     std::thread companionThread_;
     std::filesystem::path controlPath_, pendingCapturePath_;
     unsigned captureCounter_{}, captureFrames_{};
-    int requestedTab_{-1}, selectedMap_{-1};
+    int requestedTab_{-1};
+    std::uint32_t selectedEpoch_{};
+    std::uint8_t selectedLevel_{};
+    net::MapRef selectedCustom_;
     bool openSettingsPopup_{};
     bool installed_{}, platformReady_{}, rendererReady_{};
     VtableTargets targets_;
@@ -2658,8 +2776,8 @@ private:
 };
 
 Overlay::Overlay(net::CoopSession& session, game::CoopManager& manager, const game::IEngineBridge& engine,
-                 std::filesystem::path configPath)
-    : impl_(std::make_unique<Impl>(session, manager, engine, std::move(configPath))) {}
+                 MapLibrary& maps, std::filesystem::path configPath)
+    : impl_(std::make_unique<Impl>(session, manager, engine, maps, std::move(configPath))) {}
 
 Overlay::~Overlay() = default;
 bool Overlay::install() { return impl_->install(); }

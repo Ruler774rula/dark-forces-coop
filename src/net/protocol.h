@@ -11,7 +11,7 @@
 namespace df::net {
 inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
 inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
-inline constexpr std::uint16_t kProtocolVersion = 2, kGamePort = 27015, kDiscoveryPort = 27016;
+inline constexpr std::uint16_t kProtocolVersion = 3, kGamePort = 27015, kDiscoveryPort = 27016;
 inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
 
 inline constexpr std::array kSprites{
@@ -28,6 +28,16 @@ inline constexpr std::array kLevelNames{
 using Fixed = std::int32_t;
 using Angle = std::uint16_t;
 using Color = std::array<std::uint8_t, 3>;
+using Sha256 = std::array<std::uint8_t, 32>;
+inline constexpr std::size_t kMaxMapName = 40;
+// A custom mission (.gob). An empty name means the shipped campaign.
+struct MapRef {
+    std::string name; // file name without extension
+    std::uint32_t size{};
+    Sha256 hash{};
+    [[nodiscard]] bool custom() const { return !name.empty(); }
+    bool operator==(const MapRef&) const = default;
+};
 struct Vec3 { Fixed x{}, y{}, z{}; };
 enum PlayerFlags : std::uint8_t { Alive = 1, Firing = 2, InLevel = 4 };
 
@@ -69,11 +79,13 @@ struct LobbyState {
     std::array<Slot, kMaxPlayers> slots{};
     bool inMatch{};
     std::uint8_t levelIndex{}, difficulty{1};
+    MapRef map{};
 };
 struct LevelChange {
     std::uint8_t levelIndex{}, difficulty{};
     std::uint32_t sessionGeneration{};
     std::string levelName;
+    MapRef map{};
 };
 struct PlayerState {
     std::uint8_t playerId{}, flags{Alive}, weaponId{}, animState{};
@@ -130,7 +142,7 @@ struct ChatMessage { std::uint8_t senderId{}; std::string text; };
 struct ReadyState { bool ready{}; };
 struct SetLobbyReady { bool ready{}; };
 struct UpdateProfile { Identity identity; };
-struct UpdateLobbyConfig { Rules rules; std::uint8_t levelIndex{}, difficulty{1}; };
+struct UpdateLobbyConfig { Rules rules; std::uint8_t levelIndex{}, difficulty{1}; MapRef map{}; };
 struct StartMatch { bool force{}; };
 struct ReturnToLobby {};
 struct JoinMatch {};
@@ -149,6 +161,8 @@ struct Packet {
 [[nodiscard]] std::optional<Packet> decode(std::span<const std::uint8_t> bytes);
 [[nodiscard]] bool reliable(const Message& message);
 [[nodiscard]] bool validUtf8(std::string_view text);
+// Safe to use as a file name: no separators, dots at the ends or device names.
+[[nodiscard]] bool validMapName(std::string_view name);
 [[nodiscard]] constexpr bool newer(std::uint32_t a, std::uint32_t b) {
     return a != b && (a - b) < 0x80000000u;
 }

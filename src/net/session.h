@@ -31,6 +31,7 @@ struct SessionView {
     std::uint64_t epoch{};
     std::uint16_t gamePort{};
     bool matchJoined{};
+    Endpoint server{}; // client only: where the host listens
     [[nodiscard]] bool connected() const {
         return mode == SessionMode::hosting || mode == SessionMode::client;
     }
@@ -68,11 +69,11 @@ public:
     bool kick(std::uint8_t id, std::string reason = "Removed by host");
     bool setLobbyReady(bool ready);
     bool updateProfile(Identity identity);
-    bool updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty);
+    bool updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map = {});
     bool startMatch(bool force = false);
     bool returnToLobby();
     bool joinMatch();
-    bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1);
+    bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1, MapRef map = {});
     bool disconnect(std::string reason = "Left session");
     [[nodiscard]] SessionView view() const;
     std::deque<SessionEvent> drainEvents();
@@ -103,7 +104,7 @@ private:
     void admit(Endpoint endpoint, const JoinRequest& request);
     void remove(std::uint8_t id, std::string reason, bool sendKick);
     void applyLevel(LevelChange level);
-    void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty);
+    void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map);
     void applyPlayer(const PlayerState& state);
     void dispatch(Message message, std::uint8_t sender, bool hostSide);
     void discoveryTick();

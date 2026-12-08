@@ -2,6 +2,7 @@
 
 #include "net/protocol.h"
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 
@@ -21,6 +22,7 @@ struct LocalPlayerSnapshot {
     // Front end: title screen, main menu or one of its submenus. False in a level, in the
     // opening intro and in the briefing or cutscene screens between missions.
     bool inMainMenu{};
+    std::string mapId; // custom mission mounted by the bridge, empty for the campaign
 };
 struct RemotePlayerVisual {
     net::Identity identity;
@@ -78,6 +80,9 @@ public:
     // Aborts the running mission back to the main menu, like the pause menu does.
     virtual bool returnToMainMenu() { return false; }
     virtual void openMainMenu() {}
+    // Mounts a custom mission archive (empty id restores the campaign). Only works from
+    // the main menu; returns true once localPlayer().mapId matches.
+    virtual bool selectMap(const std::string& /*id*/, const std::filesystem::path& /*gob*/) { return false; }
 };
 
 using GameTick = void (*)(void* context);

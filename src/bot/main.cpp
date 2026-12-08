@@ -1,3 +1,5 @@
+#include "common/map_library.h"
+#include "net/map_transfer.h"
 #include "net/session.h"
 
 #include <windows.h>
@@ -20,6 +22,7 @@ struct Options {
     std::uint16_t port{kGamePort};
     unsigned count{1}, level{}, duration{};
     Pattern pattern{Pattern::orbit};
+    std::filesystem::path map, download;
 };
 std::atomic_bool exiting{};
 
@@ -68,6 +71,10 @@ std::optional<Options> arguments(int argc, wchar_t** argv) {
             opts.host = value == L"host";
         } else if (flag == L"--host") {
             opts.address = utf8(value);
+        } else if (flag == L"--map") {
+            opts.map = std::filesystem::path(value);
+        } else if (flag == L"--download") {
+            opts.download = std::filesystem::path(value);
         } else if (flag == L"--name") {
             opts.name = utf8(value);
             if (opts.name.empty() || !validUtf8(opts.name)) return std::nullopt;
@@ -184,7 +191,7 @@ struct Bot {
                     updateTestProfile();
                     session.updateLobbyConfig(view.lobby.rules, 4, 2);
                 }
-                if (!host) session.setLobbyReady(true);
+                if (!host && (!view.lobby.map.custom() || opts.download.empty())) session.setLobbyReady(true);
                 if (opts.exerciseLobby && !host) readyAt = now + 250;
             }
             if (readyAt && now >= readyAt) {
@@ -274,7 +281,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "coop_bot --mode client --host 127.0.0.1 --port 27015 --count 1..7 "
                      "--pattern orbit|patrol|follow --name Bot [--duration seconds]\n"
                      "coop_bot --mode host --port 27015 --level 0 --name DedicatedTestHost [--duration seconds]\n"
-                     "         [--lobby | --in-match] [--start-when-ready players] [--exercise-lobby]\n";
+                     "         [--lobby | --in-match] [--start-when-ready players] [--exercise-lobby]\n"
+                     "         host: [--map mission.gob]   client: [--download folder]\n";
         return 0;
     }
     const auto opts = arguments(argc, argv);
@@ -304,8 +312,50 @@ int wmain(int argc, wchar_t** argv) {
         }
         bots.push_back(std::move(bot));
     }
+    // Custom maps: the host offers one file, a client stores it under <folder>/df_maps.
+    std::unique_ptr<df::MapLibrary> library;
+    std::unique_ptr<MapServer> server;
+    std::unique_ptr<MapDownloader> downloader;
+    if (opts->host && !opts->map.empty()) {
+        library = std::make_unique<df::MapLibrary>(std::filesystem::absolute(opts->map).parent_path());
+        library->refresh();
+        MapRef chosen;
+        for (const auto& entry : library->list()) {
+            if (entry.path.filename() == opts->map.filename()) chosen = entry.ref;
+        }
+        if (!chosen.custom()) {
+            std::cerr << "Not a usable map\n";
+            return 2;
+        }
+        auto& session = bots.front()->session;
+        session.changeLevel(0, 1, chosen);
+        server = std::make_unique<MapServer>(session, *library);
+    } else if (!opts->host && !opts->download.empty()) {
+        library = std::make_unique<df::MapLibrary>(opts->download);
+        library->refresh();
+        downloader = std::make_unique<MapDownloader>(*library);
+    }
     const auto started = monotonicMilliseconds();
+    MapDownloader::State reported{};
     while (!exiting) {
+        if (downloader) {
+            auto& session = bots.front()->session;
+            const auto view = session.view();
+            if (view.lobby.map.custom() && !library->find(view.lobby.map) &&
+                downloader->status().state == MapDownloader::State::idle) {
+                downloader->start(view.server, view.lobby.map);
+            }
+            const auto status = downloader->status();
+            if (status.state != reported) {
+                reported = status.state;
+                if (reported == MapDownloader::State::done) {
+                    std::cout << "map downloaded " << status.map.name << " " << status.received << " bytes\n";
+                    if (!view.lobby.inMatch) session.setLobbyReady(true);
+                } else if (reported == MapDownloader::State::failed) {
+                    std::cout << "map download failed: " << status.error << "\n";
+                }
+            }
+        }
         const auto now = monotonicMilliseconds();
         if (opts->duration && now - started >= std::uint64_t(opts->duration) * 1000) break;
         unsigned index{};

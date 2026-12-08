@@ -4,6 +4,7 @@
 #include "game/interpolation.h"
 #include "net/session.h"
 
+#include <functional>
 #include <map>
 
 namespace df::game {
@@ -13,6 +14,8 @@ public:
     void tick(std::uint64_t nowMs);
     void shutdown();
     [[nodiscard]] LocalPlayerSnapshot local() const;
+    using MapResolver = std::function<std::optional<std::filesystem::path>(const net::MapRef&)>;
+    void setMapResolver(MapResolver resolver) { mapResolver_ = std::move(resolver); }
 
 private:
     struct Remote {
@@ -40,6 +43,7 @@ private:
     void updateEnemyTracks(const net::EnemySnapshot& batch, std::uint64_t receivedAt);
     void forgetRemote(std::size_t id, bool handlesValid);
 
+    MapResolver mapResolver_;
     net::CoopSession& session_;
     IEngineBridge& engine_;
     net::SessionView view_;

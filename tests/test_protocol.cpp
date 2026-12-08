@@ -239,7 +239,7 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kMaxPacket, std::size_t{1536});
     CHECK_EQ(kMaxName, std::size_t{32});
     CHECK_EQ(kMaxChat, std::size_t{160});
-    CHECK_EQ(kProtocolVersion, std::uint16_t{2});
+    CHECK_EQ(kProtocolVersion, std::uint16_t{3});
     CHECK_EQ(kGamePort, std::uint16_t{27015});
     CHECK_EQ(kDiscoveryPort, std::uint16_t{27016});
     CHECK_EQ(kHostId, std::uint8_t{0});
@@ -416,7 +416,7 @@ TEST("protocol v2 fields are validated individually") {
     EXPECT_ACCEPT_AT(profile, spriteOffset, 7);
 
     const auto config = encoded(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
-    REQUIRE_EQ(config.size(), std::size_t{19});
+    REQUIRE_EQ(config.size(), std::size_t{20});
     EXPECT_REJECT_AT(config, 11, 1);  // maxPlayers below 2
     EXPECT_REJECT_AT(config, 11, 9);  // maxPlayers above 8
     EXPECT_REJECT_AT(config, 12, 2);  // friendlyFire is a bool byte

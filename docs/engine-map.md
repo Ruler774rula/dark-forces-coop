@@ -206,6 +206,18 @@ g_hudTextDirty = 1;
   (`12F2D0`); `warp x z` is `A4730`.
 - `g_modLoaded` `55F119` disables achievements.
 
+## Custom missions (GOB archives)
+
+- Search table: 8 slots of `GobArchive*` at `55E3D0`, searched in order. Slot 0 is the `-u<file>.gob`
+  archive; the rest are the shipped ones. Names and reload flags are at `488FB0`, stride 16.
+- `-u` is only read at start-up, which is why the launch option was needed. The mod does the same from
+  the main menu: write the path to the buffer at `55E410`, open it with `8EF20`, put it in slot 0, set
+  `g_modLoaded`, refresh the sound cache and reload the level list (`7F8B0`, arrays at `707920`,
+  `707928`, `707930`).
+- Files are addressed as `>GOB<slot>FILE<index>>name`. The sound cache stores that string, so after
+  changing an archive call `DB6A0` (looks every cached sound up again by name). Without it the game
+  crashes in `76A80` the next time such a sound is loaded. The engine's own reload (`76660`) does this.
+
 ## Not determined
 
 - How to **register or execute** a KEX console command.

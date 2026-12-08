@@ -22,6 +22,10 @@ bool identityValid(const Identity& identity) {
     return !encode({0, JoinRequest{1, identity}}).empty();
 }
 
+std::string levelTitle(std::uint8_t index, const MapRef& map) {
+    return map.custom() ? map.name : std::string(kLevelNames[index]);
+}
+
 bool sameItem(const ItemKeyGoalEvent& a, const ItemKeyGoalEvent& b) {
     if (a.kind != b.kind || a.id != b.id) return false;
     return a.kind == ItemKind::Key || a.kind == ItemKind::Goal ||
@@ -81,7 +85,7 @@ bool CoopSession::join(Endpoint host, Identity identity) {
         return false;
     }
     discoveryOpen_ = discovery_->bind(0, true);
-    server_ = host;
+    server_ = state_.server = host;
     state_.gamePort = host.port;
     identity_ = std::move(identity);
     joinNonce_ = ++nextNonce_;
@@ -202,8 +206,8 @@ bool CoopSession::updateProfile(Identity identity) {
     return identityValid(identity) && send(UpdateProfile{std::move(identity)});
 }
 
-bool CoopSession::updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty) {
-    const UpdateLobbyConfig config{rules, level, difficulty};
+bool CoopSession::updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map) {
+    const UpdateLobbyConfig config{rules, level, difficulty, std::move(map)};
     return !encode({0, config}).empty() && view().mode == SessionMode::hosting && send(config);
 }
 
@@ -221,9 +225,10 @@ bool CoopSession::joinMatch() {
         send(JoinMatch{}, current.epoch, current.level.sessionGeneration);
 }
 
-bool CoopSession::changeLevel(std::uint8_t index, std::uint8_t difficulty) {
+bool CoopSession::changeLevel(std::uint8_t index, std::uint8_t difficulty, MapRef map) {
     if (index >= kLevelNames.size() || difficulty > 2 || view().mode != SessionMode::hosting) return false;
-    return send(LevelChange{index, difficulty, 1, kLevelNames[index]});
+    const LevelChange change{index, difficulty, 1, levelTitle(index, map), std::move(map)};
+    return !encode({0, change}).empty() && send(change);
 }
 
 bool CoopSession::disconnect(std::string reason) {
@@ -403,7 +408,8 @@ void CoopSession::handleClient(Packet packet) {
     } else if (const auto* lobby = std::get_if<LobbyState>(&packet.message)) {
         const bool transitionPending = pendingLevel_ && pendingLevel_->sessionGeneration == packet.generation;
         if (transitionPending) {
-            if (pendingLevel_->levelIndex != lobby->levelIndex || pendingLevel_->difficulty != lobby->difficulty) return;
+            if (pendingLevel_->levelIndex != lobby->levelIndex || pendingLevel_->difficulty != lobby->difficulty ||
+                pendingLevel_->map != lobby->map) return;
             applyLevel(std::move(*pendingLevel_));
             pendingLevel_.reset();
         }
@@ -419,7 +425,8 @@ void CoopSession::handleClient(Packet packet) {
         if (!lobby->inMatch) {
             state_.level.levelIndex = lobby->levelIndex;
             state_.level.difficulty = lobby->difficulty;
-            state_.level.levelName = kLevelNames[lobby->levelIndex];
+            state_.level.map = lobby->map;
+            state_.level.levelName = levelTitle(lobby->levelIndex, lobby->map);
         }
         emit(*lobby);
     } else if (packet.generation == state_.level.sessionGeneration && packet.generation != 0) {
@@ -441,16 +448,17 @@ void CoopSession::applyLevel(LevelChange level) {
     emit(state_.level);
 }
 
-void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty) {
+void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map) {
     state_.lobby.inMatch = state_.matchJoined = inMatch;
     state_.lobby.levelIndex = index;
     state_.lobby.difficulty = difficulty;
+    state_.lobby.map = map;
     if (!inMatch) {
         for (std::size_t id = 1; id < kMaxPlayers; ++id) state_.lobby.slots[id].lobbyReady = false;
     }
     auto generation = state_.level.sessionGeneration + 1;
     if (!generation) ++generation;
-    applyLevel({index, difficulty, generation, kLevelNames[index]});
+    applyLevel({index, difficulty, generation, levelTitle(index, map), map});
     broadcast(state_.level);
     updateLobby();
 }
@@ -551,8 +559,8 @@ void CoopSession::handleLocal(Message message) {
     }
     if (auto* level = std::get_if<LevelChange>(&message)) {
         if (!hosting || level->levelIndex >= kLevelNames.size() || level->difficulty > 2) return;
-        if (state_.lobby.inMatch) transition(true, level->levelIndex, level->difficulty);
-        else handleLocal(UpdateLobbyConfig{state_.lobby.rules, level->levelIndex, level->difficulty});
+        if (state_.lobby.inMatch) transition(true, level->levelIndex, level->difficulty, level->map);
+        else handleLocal(UpdateLobbyConfig{state_.lobby.rules, level->levelIndex, level->difficulty, level->map});
         return;
     }
     if (const auto* config = std::get_if<UpdateLobbyConfig>(&message)) {
@@ -560,9 +568,14 @@ void CoopSession::handleLocal(Message message) {
             encode({0, *config}).empty()) return;
         auto& lobby = state_.lobby;
         lobby.rules = config->rules;
+        if (lobby.map != config->map) {
+            // Guests have to confirm again: they may not have the new map.
+            for (std::size_t i = 1; i < kMaxPlayers; ++i) lobby.slots[i].lobbyReady = false;
+            lobby.map = state_.level.map = config->map;
+        }
         lobby.levelIndex = state_.level.levelIndex = config->levelIndex;
         lobby.difficulty = state_.level.difficulty = config->difficulty;
-        state_.level.levelName = kLevelNames[config->levelIndex];
+        state_.level.levelName = levelTitle(config->levelIndex, config->map);
         updateLobby();
         return;
     }
@@ -570,12 +583,12 @@ void CoopSession::handleLocal(Message message) {
         if (hosting && !state_.lobby.inMatch && (start->force ||
             std::all_of(state_.lobby.slots.begin() + 1, state_.lobby.slots.end(),
                 [](const Slot& slot) { return !slot.occupied || slot.lobbyReady; }))) {
-            transition(true, state_.lobby.levelIndex, state_.lobby.difficulty);
+            transition(true, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map);
         }
         return;
     }
     if (std::holds_alternative<ReturnToLobby>(message)) {
-        if (hosting && state_.lobby.inMatch) transition(false, state_.lobby.levelIndex, state_.lobby.difficulty);
+        if (hosting && state_.lobby.inMatch) transition(false, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map);
         return;
     }
     if (std::holds_alternative<JoinMatch>(message)) {
