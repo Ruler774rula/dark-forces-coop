@@ -155,11 +155,12 @@ void fields(Archive<R>& a, T& m) {
     } else if constexpr (std::same_as<T, Disconnect> || std::same_as<T, Kick>) {
         a.string(m.reason, kMaxChat);
     } else if constexpr (std::same_as<T, LobbyState>) {
-        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty, m.map);
+        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty, m.map, m.missionComplete, m.advanceCountdownSec);
         std::size_t occupied{};
         for (const auto& slot : m.slots) occupied += slot.occupied;
         a.ok &= occupied <= m.rules.maxPlayers && m.levelIndex <= kLastLevel && m.difficulty <= 2 &&
-            (!m.map.custom() || m.levelIndex == 0);
+            (!m.map.custom() || m.levelIndex == 0) && m.advanceCountdownSec <= 30 &&
+            (m.missionComplete || m.advanceCountdownSec == 0);
     } else if constexpr (std::same_as<T, LevelChange>) {
         a(m.levelIndex, m.difficulty, m.sessionGeneration);
         a.string(m.levelName, 48);

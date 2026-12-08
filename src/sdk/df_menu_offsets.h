@@ -60,6 +60,7 @@ using KexStrAssign_t = void (*)(void* kexStr, const char* text, std::size_t leng
 using MenuPanelAddItem_t = void (*)(void* panel, std::byte* item); // appends, takes ownership
 using MenuPanelRebuild_t = void (*)(void* panel);            // recomputes sections and name map
 using MenuCloseAll_t = void (*)(bool skipConfigSave);
+using TitleDraw_t = void (*)();
 } // namespace fn
 
 // ---- functions -------------------------------------------------------------
@@ -76,6 +77,8 @@ inline constexpr Pattern MenuPanelRebuild{"MenuPanelRebuild",
     "48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 40 4C 8B F1", 0x23CE70};
 inline constexpr Pattern MenuCloseAll{"MenuCloseAll",
     "48 89 5C 24 08 57 48 83 EC 20 0F B6 D9 48 8D 4C 24 38", 0x178ED0};
+inline constexpr Pattern TitleDraw{"TitleDraw",
+    "40 55 48 8D 6C 24 F0 48 81 EC 10 01 00 00 48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 08 84 C0 0F 84", 0x802E0};
 } // namespace pat
 
 // ---- referenced addresses --------------------------------------------------
@@ -108,6 +111,11 @@ inline constexpr DataPattern g_pistolOwned{"g_pistolOwned",
 // u8: with g_endMission, leaves the mission for the main menu.
 inline constexpr DataPattern g_abortToMenu{"g_abortToMenu",
     "C6 05 ?? ?? ?? ?? 01 48 83 C4 58 C3", 0x7002E8, 2, 7, 0x9EF2B};
+// kexRHI* (D3D11 or Vulkan renderer interface) and kexTexture* holding gfx/TitleScreen.png.
+inline constexpr DataPattern g_rhi{"g_rhi",
+    "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 08 84 C0 0F 84 60 05 00 00", 0x66B2A8, 3, 7, 0x802EE};
+inline constexpr DataPattern g_titleTexture{"g_titleTexture",
+    "48 8B 05 ?? ?? ?? ?? C7 45 20 00 00 00 FF 48 85 C0 0F 84", 0x66E358, 3, 7, 0x8045A};
 } // namespace data
 
 } // namespace df::sdk::menu

@@ -27,7 +27,7 @@ Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Fo
 
 - **Integración nativa en el Menú Principal:** Inyecta el botón **`Multijugador`** justo debajo de *Seleccionar misión* usando la propia fábrica de ítems de KEX (compatible con ratón, teclado y mando, **sin tocar ningún archivo del juego en disco**).
 - **Flujo completo de Multijugador (2–8 jugadores en LAN):**
-  - **Hospedar partida:** Abre la Sala Lobby en estado `EN SALA`, permite elegir cualquiera de las **14 misiones**, dificultad (*Fácil/Medio/Difícil*) y **Ajustes de Sala** (máx. jugadores `2–8`, Fuego amigo, Respawn estilo Doom, Retraso respawn, Conservar armas, Llaves compartidas, Puerto).
+  - **Hospedar partida:** Abre la Sala Lobby en estado `EN SALA`, permite elegir cualquiera de las **14 misiones de campaña**, el nivel extra **El Vengador (Prototipo)** de la Cámara acorazada o cualquier **mapa personalizado (`.gob`)**, dificultad (*Fácil/Medio/Difícil*) y **Ajustes de Sala** (máx. jugadores `2–8`, Fuego amigo, Respawn estilo Doom, Retraso respawn, Conservar armas, Llaves compartidas, Puerto).
   - **Unirse a partida:** Explorador LAN con descubrimiento automático (UDP `27016`), estado en vivo (**`EN SALA`** / **`EN PARTIDA`**), ping, conexión directa por **IPv4 manual** (`27015` por defecto) y **unión en caliente (drop-in)** si la partida ya ha empezado.
   - **Sala Lobby con Previsualización HD en vivo:** Reaprovecha las fuentes nativas de `DarkEX.kpf`, los iconos nativos de dificultad y los **sprites HD `.wxx` reales de `enhanced.gob`** (con fallback `.WAX`) para previsualizar, rotar 360°, animar (*Quieto / Caminar / Disparar*) y tintar en tiempo real los 8 personajes (`Comando`, `Crix Madine`, `Boba Fett`, `Soldado de asalto`, `Oficial imperial`, `Ree-Yees`, `Bossk`, `Guardia gamorreano`).
   - **Arranque sincronizado desde el Lobby:** Cuando los invitados pulsan **`¡ESTOY LISTO!`** y el Host pulsa **`EMPEZAR PARTIDA`**, todos entran directamente en la misión seleccionada desde el menú principal (sin pasar manualmente por single-player).
@@ -36,8 +36,10 @@ Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Fo
   - En partida, aparece en la esquina inferior izquierda (justo encima del indicador de salud/escudos) y se atenúa automáticamente tras unos segundos.
   - Pulsa **`T`** o **`Y`** para escribir (el teclado queda aislado del juego mientras escribes), **`Enter`** para enviar y **`Esc`** para cancelar.
 - **Menú rápido in-game (`F9` / `Insert`):** Cambio de mapa en caliente (`Change Map` / `Next Mission >>`), regreso al Lobby, expulsión de jugadores y pestaña de diagnóstico/hooks, con aislamiento total de ratón/teclado (`SDL2`) y cursor visible.
-- **Mundo y combate cooperativo sincronizado:** Puertas/ascensores/triggers INF, llaves y objetivos compartidos, enemigos e IA multi-objetivo, proyectiles, explosiones, *Weapon Stay* y *Doom Respawn*.
-- **Soporte automático Vulkan + DirectX 11:** Overlay nativo en D3D11 y overlay transparente automático en Vulkan.
+- **Fin de misión con votación `Enter`:** Al completar una misión, todos los jugadores pulsan **`Enter`** para marcarse listos (sin pausar la partida): si todos están listos avanza al instante al siguiente nivel; si al menos la mitad están listos arranca una cuenta atrás de **30 segundos**; al terminar *Arc Hammer*, *El Vengador* o un mapa personalizado, todos vuelven automáticamente al Lobby.
+- **Pausa cooperativa en vivo y automapa:** Abrir el menú `Esc` en cooperativo no pausa el audio ni la simulación del mundo ni los eventos del anfitrión. Los compañeros aparecen dibujados de forma nativa en el automapa (`TAB` y `PDA`).
+- **Mundo y combate cooperativo sincronizado:** Puertas/ascensores/triggers INF, llaves y objetivos compartidos, enemigos (incluidos Mouse Droids y torretas) e IA multi-objetivo, proyectiles, explosiones, *Weapon Stay* y *Doom Respawn*.
+- **Soporte automático Vulkan + DirectX 11:** Overlay nativo con transiciones CRT de KEX y fondo limpio en todos los menús (conservando el logo original en "Pulsa para continuar") en D3D11 y overlay transparente automático en Vulkan.
 
 ---
 

@@ -22,6 +22,7 @@ struct LocalPlayerSnapshot {
     // Front end: title screen, main menu or one of its submenus. False in a level, in the
     // opening intro and in the briefing or cutscene screens between missions.
     bool inMainMenu{};
+    bool pauseMenuOpen{}; // native in-game Esc pause menu or prompt dialog is open
     std::string mapId; // custom mission mounted by the bridge, empty for the campaign
 };
 struct RemotePlayerVisual {

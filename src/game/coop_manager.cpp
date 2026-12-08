@@ -183,10 +183,10 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     const auto desiredMap = mapId(desired.map);
     const bool sameLevel = local_.loaded && local_.levelIndex == desired.levelIndex &&
                            local_.difficulty == desired.difficulty && local_.mapId == desiredMap;
-    // A custom mission has no next one: finishing it takes everybody back to the lobby.
-    if (hosting && desired.map.custom() && sameLevel && ready_ && local_.missionComplete) {
-        session_.returnToLobby();
-        return false;
+    // When all mission objectives are complete on the host, open the co-op ready vote
+    // (all ready -> advance immediately; >=50% ready -> 30s countdown; last campaign level/custom/Avenger -> lobby).
+    if (hosting && sameLevel && ready_ && local_.missionComplete && !view_.lobby.missionComplete) {
+        session_.reportMissionComplete();
     }
     if (ready_ && (!sameLevel || worldReplaced || local_.loading)) {
         clearWorld(local_.loaded && wasLoaded_ && !worldReplaced && !local_.loading);

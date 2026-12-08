@@ -18,6 +18,20 @@ struct GameTexture {
     int width{}, height{};
 };
 
+struct RgbaImage {
+    std::vector<std::uint8_t> pixels;
+    unsigned width{};
+    unsigned height{};
+    [[nodiscard]] bool valid() const {
+        return width > 0 && height > 0 && pixels.size() == std::size_t(width) * std::size_t(height) * 4;
+    }
+};
+
+// Builds the clean starfield + planet menu background (logo and Moldy Crow removed)
+// from DarkEX.kpf purely in memory. Shared by both the Multiplayer overlay and the
+// native KEX menu background hook.
+RgbaImage loadCleanTitleRgba(const std::filesystem::path& directory);
+
 struct CharacterFrame {
     GameTexture texture;
     int offsetX{}, offsetY{};
@@ -33,6 +47,7 @@ public:
                        std::uint32_t tint);
 
     ImFont* titleFont{};
+    ImFont* legendFont{};
     ImFont* menuItemFont{};
     ImFont* barFont{};
     ImFont* heading{};
@@ -42,6 +57,7 @@ public:
     GameTexture title, panel, vaultPanel, greenPanel, miniPopup, dialog, cursor;
     GameTexture confirmBtn, confirmBtnHover, confirmBtnPressed;
     GameTexture arrowLeft, arrowLeftActive, arrowRight, arrowRightActive;
+    GameTexture arrowUpDisabled, arrowDownDisabled, sliderMiddle;
     std::array<GameTexture, 3> difficulty;
     std::array<GameTexture, 19> rebelCursor;
     std::array<GameTexture, 19> smallRebelCursor;

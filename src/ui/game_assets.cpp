@@ -206,12 +206,17 @@ GameTexture png(StoredZip& zip, ID3D11Device* device, std::string_view name) {
 // Removes the baked logo and Moldy Crow ship from gfx/TitleScreen.png in memory,
 // replacing that region seamlessly with the real blue starfield sampled from its edges
 // while keeping the glowing planet below untouched and DarkEX.kpf unmodified on disk.
-GameTexture cleanTitleBackground(StoredZip& zip, ID3D11Device* device) {
+RgbaImage buildCleanTitleRgba(StoredZip& zip) {
     const auto bytes = zip.get("gfx/TitleScreen.png");
     if (bytes.empty()) return {};
     int w{}, h{};
     auto* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
     if (!rgba) return {};
+    RgbaImage img;
+    img.width = static_cast<unsigned>(w);
+    img.height = static_cast<unsigned>(h);
+    img.pixels.assign(rgba, rgba + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+    stbi_image_free(rgba);
     if (w >= 1920 && h >= 1080) {
         const float sxScale = static_cast<float>(w) / 3840.0f;
         const float syScale = static_cast<float>(h) / 2160.0f;
@@ -227,7 +232,8 @@ GameTexture cleanTitleBackground(StoredZip& zip, ID3D11Device* device) {
         const int xRightStart = static_cast<int>(2320.0f * sxScale);
         const int xRightEnd = static_cast<int>(2680.0f * sxScale);
 
-        Bytes orig(rgba, rgba + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+        const Bytes orig = img.pixels;
+        auto* dst = img.pixels.data();
         for (int x = x0; x < x1; ++x) {
             const float rightT = std::clamp(float(x - xRightStart) / float(std::max(1, xRightEnd - xRightStart)), 0.0f, 1.0f);
             const int yEnd = std::min(h, static_cast<int>(yBase + (yRight - yBase) * rightT));
@@ -247,24 +253,28 @@ GameTexture cleanTitleBackground(StoredZip& zip, ID3D11Device* device) {
                 const auto srcIdx = (static_cast<std::size_t>(sy) * w + sx) * 4;
                 const auto dstIdx = (static_cast<std::size_t>(y) * w + x) * 4;
                 if (a >= 0.999f) {
-                    rgba[dstIdx + 0] = orig[srcIdx + 0];
-                    rgba[dstIdx + 1] = orig[srcIdx + 1];
-                    rgba[dstIdx + 2] = orig[srcIdx + 2];
-                    rgba[dstIdx + 3] = 255;
+                    dst[dstIdx + 0] = orig[srcIdx + 0];
+                    dst[dstIdx + 1] = orig[srcIdx + 1];
+                    dst[dstIdx + 2] = orig[srcIdx + 2];
+                    dst[dstIdx + 3] = 255;
                 } else {
                     for (int c = 0; c < 3; ++c) {
                         const float d = static_cast<float>(orig[dstIdx + c]);
                         const float s = static_cast<float>(orig[srcIdx + c]);
-                        rgba[dstIdx + c] = static_cast<std::uint8_t>(std::clamp(d + (s - d) * a, 0.0f, 255.0f));
+                        dst[dstIdx + c] = static_cast<std::uint8_t>(std::clamp(d + (s - d) * a, 0.0f, 255.0f));
                     }
-                    rgba[dstIdx + 3] = 255;
+                    dst[dstIdx + 3] = 255;
                 }
             }
         }
     }
-    auto result = makeTexture(device, rgba, static_cast<unsigned>(w), static_cast<unsigned>(h));
-    stbi_image_free(rgba);
-    return result;
+    return img;
+}
+
+GameTexture cleanTitleBackground(StoredZip& zip, ID3D11Device* device) {
+    const auto img = buildCleanTitleRgba(zip);
+    if (!img.valid()) return {};
+    return makeTexture(device, img.pixels.data(), img.width, img.height);
 }
 
 ImFont* font(StoredZip& zip, std::string_view name, float pixels) {
@@ -272,7 +282,26 @@ ImFont* font(StoredZip& zip, std::string_view name, float pixels) {
     if (bytes.empty()) return nullptr;
     auto* copy = IM_ALLOC(bytes.size());
     std::copy(bytes.begin(), bytes.end(), static_cast<std::uint8_t*>(copy));
-    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(copy, static_cast<int>(bytes.size()), pixels, nullptr, kGlyphs);
+    ImFontConfig cfg;
+    cfg.OversampleH = 3;
+    cfg.OversampleV = 2;
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(copy, static_cast<int>(bytes.size()), pixels, &cfg, kGlyphs);
+}
+
+// Reproduces Dark Forces Remaster's 1.2x vertical CRT pixel aspect ratio inside the datapad
+// (0x14042B274 = 1.2f in KEX menu rendering) by condensing glyph horizontal metrics by 1 / 1.2.
+void condenseFont(ImFont* f, float xScale) {
+    if (!f) return;
+    for (int i = 0; i < f->Glyphs.Size; ++i) {
+        auto& g = f->Glyphs[i];
+        g.X0 *= xScale;
+        g.X1 *= xScale;
+        g.AdvanceX *= xScale;
+    }
+    for (int i = 0; i < f->IndexAdvanceX.Size; ++i) {
+        f->IndexAdvanceX[i] *= xScale;
+    }
+    f->FallbackAdvanceX *= xScale;
 }
 
 // WAX cells store indexed pixels in columns. Compressed columns use literal
@@ -324,19 +353,32 @@ GameTexture waxCell(ID3D11Device* device, Data wax, std::size_t cell, Data palet
 
 void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* device) {
     StoredZip zip(directory / L"DarkEX.kpf");
-    body = font(zip, "fonts/LibreFranklin-Medium.ttf", 17);
+    // Native Dark Forces Remaster uses fonts/Inter-Bold.otf for every menu screen.
+    // Fonts rendered inside the datapad are condensed horizontally by 1 / 1.2 to match
+    // KEX's 1.2x vertical CRT aspect stretch; titleFont and legendFont stay 1:1 screen-space.
+    body = font(zip, "fonts/Inter-Bold.otf", 19);
     if (!body) {
         ImFontConfig fallback;
-        fallback.SizePixels = 17;
+        fallback.SizePixels = 19;
         body = ImGui::GetIO().Fonts->AddFontDefault(&fallback);
     }
-    titleFont = font(zip, "fonts/Inter-Bold.otf", 52);
-    menuItemFont = font(zip, "fonts/Inter-Bold.otf", 37);
-    barFont = font(zip, "fonts/Inter-Bold.otf", 26);
-    heading = font(zip, "fonts/Inter-Bold.otf", 22);
-    button = font(zip, "fonts/Inter-Bold.otf", 18);
+    titleFont = font(zip, "fonts/Inter-Bold.otf", 64);
+    legendFont = font(zip, "fonts/Inter-Bold.otf", 28);
+    menuItemFont = font(zip, "fonts/Inter-Bold.otf", 55);
+    barFont = font(zip, "fonts/Inter-Bold.otf", 38);
+    heading = font(zip, "fonts/Inter-Bold.otf", 24);
+    button = font(zip, "fonts/Inter-Bold.otf", 21);
     mono = font(zip, "fonts/RobotoMono-Bold.ttf", 16);
     ImGui::GetIO().FontDefault = body;
+
+    if (ImGui::GetIO().Fonts->Build()) {
+        constexpr float kCrtCondense = 1.0f / 1.2f;
+        condenseFont(body, kCrtCondense);
+        condenseFont(menuItemFont, kCrtCondense);
+        condenseFont(barFont, kCrtCondense);
+        condenseFont(heading, kCrtCondense);
+        condenseFont(button, kCrtCondense);
+    }
 
     title = cleanTitleBackground(zip, device);
     panel = png(zip, device, "gfx/menu/main_window.png");
@@ -352,6 +394,9 @@ void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* devi
     arrowLeftActive = png(zip, device, "gfx/menu/arrow_left_active.png");
     arrowRight = png(zip, device, "gfx/menu/arrow_right.png");
     arrowRightActive = png(zip, device, "gfx/menu/arrow_right_active.png");
+    arrowUpDisabled = png(zip, device, "gfx/menu/arrow_up_disabled.png");
+    arrowDownDisabled = png(zip, device, "gfx/menu/arrow_down_disabled.png");
+    sliderMiddle = png(zip, device, "gfx/menu/field_middle_vert.png");
 
     constexpr std::array paths{"gfx/menu/MISS_EASY.png", "gfx/menu/MISS_MED.png", "gfx/menu/MISS_HARD.png"};
     for (unsigned i = 0; i < paths.size(); ++i) difficulty[i] = png(zip, device, paths[i]);
@@ -499,5 +544,10 @@ void GameAssets::drawCharacter(ImDrawList& draw, const CharacterFrame& frame, Im
     draw.AddImage(reinterpret_cast<ImTextureID>(frame.texture.view.Get()), min, max,
                   {frame.flipped ? 1.0f : 0.0f, 0}, {frame.flipped ? 0.0f : 1.0f, 1}, tint);
     if (point) draw.AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+}
+
+RgbaImage loadCleanTitleRgba(const std::filesystem::path& directory) {
+    StoredZip zip(directory / "DarkEX.kpf");
+    return buildCleanTitleRgba(zip);
 }
 } // namespace df::ui

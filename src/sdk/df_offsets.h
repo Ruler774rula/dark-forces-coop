@@ -124,6 +124,9 @@ using AutomapDrawDot_t = void (*)(std::int32_t worldX, std::int32_t worldZ, std:
 using SoundPlay_t = std::uint32_t (*)(std::uint32_t soundId);
 using SoundPlayAt_t = void* (*)(std::int32_t soundId, std::int32_t x, std::int32_t y, std::int32_t z);
 using SoundLoad_t = std::uint32_t (*)(const char* name, std::uint16_t priority);
+using AudioPauseAll_t = void (*)();
+using AudioResumeAll_t = void (*)();
+using PlayerReadInput_t = void (*)();
 using ConsoleArgc_t = std::int32_t (*)();  // inside a console command handler
 using ConsoleArgv_t = const char* (*)(void* unused, std::int32_t index);
 using ConsoleCmdWarp_t = void (*)();  // teleport 'warp x z' handler
@@ -299,6 +302,12 @@ inline constexpr Pattern SoundPlayAt{"SoundPlayAt",
     "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 40 33 DB", 0x0DCC50};
 inline constexpr Pattern SoundLoad{"SoundLoad",
     "48 89 5C 24 20 48 89 4C 24 08 55 57 41 57", 0x0DB270};
+inline constexpr Pattern AudioPauseAll{"AudioPauseAll",
+    "40 53 48 83 EC 20 B1 01 E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 33 DB", 0x0DCF80};
+inline constexpr Pattern AudioResumeAll{"AudioResumeAll",
+    "48 89 5C 24 08 57 48 83 EC 20 33 C9 E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ??", 0x0DD030};
+inline constexpr Pattern PlayerReadInput{"PlayerReadInput",
+    "40 56 48 83 EC 20 33 F6 B8 00 08 00 00 66 21 05 ?? ?? ?? ?? 48 39 35 ?? ?? ?? ??", 0x0C3590};
 inline constexpr Pattern ConsoleArgc{"ConsoleArgc",
     "48 89 5C 24 08 57 48 83 EC 20 48 8B 3D ?? ?? ?? ??", 0x12F250};
 inline constexpr Pattern ConsoleArgv{"ConsoleArgv",
@@ -654,6 +663,14 @@ inline constexpr DataPattern g_mapZoom{"g_mapZoom",
 inline constexpr DataPattern g_automapPalette{"g_automapPalette",
     "4C 8D 05 ?? ?? ?? ?? F3 0F 59 25 ?? ?? ?? ?? 0F 28 D6 C6 45",
     0x708D90, 3, 7, 0x0A5BF5};
+// std::uint8_t - non-zero freezes local player movement/input inside PlayerReadInput (0x0C3590)
+inline constexpr DataPattern g_playerFrozen{"g_playerFrozen",
+    "40 38 35 ?? ?? ?? ?? 0F 85 FD 06 00 00",
+    0x48A628, 3, 7, 0x0C35F6};
+// std::uint32_t - number of active native confirmation/prompt dialogs on the menu stack
+inline constexpr DataPattern g_promptCount{"g_promptCount",
+    "8B 05 ?? ?? ?? ?? 85 C0 75 1F 41 B8 D8 01",
+    0x4A36FC, 2, 6, 0x178C02};
 } // namespace data
 
 } // namespace df::sdk

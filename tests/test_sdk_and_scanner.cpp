@@ -150,6 +150,7 @@ const std::vector<const sdk::Pattern*>& keyFunctions() {
         &sdk::pat::PlayerTask,
         &sdk::pat::AutomapDrawPlayer, &sdk::pat::AutomapDrawLine,
         &sdk::pat::AutomapDrawCircle, &sdk::pat::AutomapDrawDot,
+        &sdk::pat::AudioPauseAll, &sdk::pat::AudioResumeAll, &sdk::pat::PlayerReadInput,
     };
     return patterns;
 }
@@ -175,7 +176,7 @@ const std::vector<const sdk::DataPattern*>& keyGlobals() {
         &sdk::data::g_mapScreenCx, &sdk::data::g_mapScreenCy, &sdk::data::g_mapScaleX,
         &sdk::data::g_mapScaleY, &sdk::data::g_mapX0, &sdk::data::g_mapZ0,
         &sdk::data::g_mapAllLayers, &sdk::data::g_mapLayer, &sdk::data::g_mapZoom,
-        &sdk::data::g_automapPalette,
+        &sdk::data::g_automapPalette, &sdk::data::g_playerFrozen, &sdk::data::g_promptCount,
     };
     return patterns;
 }
@@ -189,6 +190,7 @@ const std::vector<const sdk::Pattern*>& menuFunctions() {
         &sdk::menu::pat::MenuPanelAddItem,
         &sdk::menu::pat::MenuPanelRebuild,
         &sdk::menu::pat::MenuCloseAll,
+        &sdk::menu::pat::TitleDraw,
     };
     return patterns;
 }
@@ -206,6 +208,8 @@ const std::vector<const sdk::DataPattern*>& menuGlobals() {
         &sdk::menu::data::g_cutscenesEnabled,
         &sdk::menu::data::g_pistolOwned,
         &sdk::menu::data::g_abortToMenu,
+        &sdk::menu::data::g_rhi,
+        &sdk::menu::data::g_titleTexture,
     };
     return patterns;
 }
@@ -403,9 +407,9 @@ TEST("SDK layouts and constants match the documented engine bytes") {
     CHECK_EQ(sdk::menu::kMainMenuPanelId, 3);
     CHECK_EQ(sdk::menu::kTemplateSize, std::size_t{0xD8});
     CHECK_EQ(sdk::menu::kPanelCount, std::size_t{0x5C});
-    CHECK_EQ(menuFunctions().size(), std::size_t{6});
-    CHECK_EQ(menuGlobals().size(), std::size_t{10});
-    CHECK_EQ(menuFunctions().size() + menuGlobals().size(), std::size_t{16});
+    CHECK_EQ(menuFunctions().size(), std::size_t{7});
+    CHECK_EQ(menuGlobals().size(), std::size_t{12});
+    CHECK_EQ(menuFunctions().size() + menuGlobals().size(), std::size_t{19});
     for (const auto* pattern : menuFunctions()) {
         CHECK_NOT_NULL(pattern->name);
         CHECK_NOT_NULL(pattern->ida);
@@ -546,7 +550,7 @@ TEST("real game binary resolves every native main menu pattern at its exact RVA"
                       " != 0x" + std::to_string(pattern->rva));
     }
     CHECK_EQ(found, static_cast<unsigned>(menuFunctions().size() + menuGlobals().size()));
-    CHECK_EQ(found, 16u);
+    CHECK_EQ(found, 19u);
     std::printf("    resolved %u native main menu patterns\n", found);
 }
 

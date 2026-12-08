@@ -16,6 +16,7 @@
 #include "common/pattern_scanner.h"
 #include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
+#include "ui/game_assets.h"
 
 #include <windows.h>
 #include <MinHook.h>
@@ -58,15 +59,15 @@ constexpr std::uint32_t kInputRespawn = 0x840; // the bits PlayerTask checks whi
 constexpr std::int32_t kProjectileTypes = 19, kEffectTypes = 18;
 constexpr std::uint32_t kExplosionPosRva = 0x55E6B8; // no AoB: exact build only
 constexpr std::uint32_t kMenuOpenPanelRva = 0x177920; // exact build helper for opening panel [3]
-// Custom mission support; RVAs of the analysed build only (see docs/engine-map.md).
+// Custom mission & Vault bonus level (AVENGER) support; RVAs of the analysed build only (see docs/engine-map.md).
 constexpr std::uintptr_t kGobSlotsRva = 0x55E3D0, kFilePathBufferRva = 0x55E410, kModLoadedRva = 0x55F119,
                          kOpenGobRva = 0x08EF20, kLoadLevelListRva = 0x07F8B0, kEngineFreeRva = 0x156B50,
-                         kRefreshSoundsRva = 0x0DB6A0;
+                         kEngineAllocRva = 0x0A7E70, kRefreshSoundsRva = 0x0DB6A0, kVaultLevelFlagRva = 0x55F099;
 constexpr std::uintptr_t kLevelArrayRvas[] = {0x707920, 0x707928, 0x707930};
 constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
 constexpr char kMenuItemName[] = "df_coop_mp";
 constexpr char kMenuItemLabel[] = "Multijugador";
-constexpr char kMenuItemHint[] = "Jugar campa\xC3\xB1" "a en cooperativo LAN (hasta 8 jugadores)"; // UTF-8
+constexpr char kMenuItemHint[] = "Jugar en cooperativo LAN (hasta 8 jugadores)"; // UTF-8
 // Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
 constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
 
@@ -120,11 +121,16 @@ struct Functions {
     menu::fn::MenuPanelAddItem_t menuAddItem{};
     menu::fn::MenuPanelRebuild_t menuRebuild{};
     menu::fn::MenuCloseAll_t menuCloseAll{};
+    menu::fn::TitleDraw_t titleDraw{};
     // optional native TAB/PDA automap draw functions
     fn::AutomapDrawPlayer_t automapDrawPlayer{};
     fn::AutomapDrawLine_t automapDrawLine{};
     fn::AutomapDrawCircle_t automapDrawCircle{};
     fn::AutomapDrawDot_t automapDrawDot{};
+    // optional live co-op pause/audio hooks
+    fn::AudioPauseAll_t audioPauseAll{};
+    fn::AudioResumeAll_t audioResumeAll{};
+    fn::PlayerReadInput_t playerReadInput{};
 };
 
 struct Globals {
@@ -150,12 +156,17 @@ struct Globals {
     // optional, see df_menu_offsets.h
     std::byte** mainMenuPanel{};
     void **menuCurrent{}, **menuNext{};
+    void** rhi{};
+    std::byte** titleTexture{};
     std::uint8_t *inTitle{}, *skipBriefing{}, *cutscenes{}, *pistol{}, *abortToMenu{};
     std::int32_t* menuStartLevel{};
     // optional TAB automap globals
     std::uint8_t *automapActive{}, *pdaActive{}, *automapPalette{};
     std::int32_t *remasterMode{}, *mapScreenCx{}, *mapScreenCy{}, *mapX0{}, *mapZ0{}, *mapAllLayers{}, *mapLayer{}, *mapZoom{};
     float *mapScaleX{}, *mapScaleY{};
+    // optional live co-op pause globals
+    std::uint8_t* playerFrozen{};
+    std::uint32_t* promptCount{};
 };
 
 struct Enemy {
@@ -378,6 +389,7 @@ public:
         if (exactBuild_) g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
         resolveMenu(scanner); // optional: never affects `complete`
         resolveAutomap(scanner); // optional: never affects `complete`
+        resolveLivePause(scanner); // optional: never affects `complete`
         status_.push_back({"Engine globals", failedGlobals == 0,
             std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
 
@@ -422,6 +434,14 @@ public:
         hook("Hook: enemy sight", f_.actorIsPlayerVisible, &hookActorIsPlayerVisible);
         if (automapReady_ && f_.automapDrawPlayer) {
             hook("Hook: automap player", f_.automapDrawPlayer, &hookAutomapDrawPlayer);
+        }
+        if (livePauseReady_) {
+            hook("Hook: audio pause", f_.audioPauseAll, &hookAudioPauseAll);
+            hook("Hook: audio resume", f_.audioResumeAll, &hookAudioResumeAll);
+            hook("Hook: pause input gate", f_.playerReadInput, &hookPlayerReadInput);
+        }
+        if (titleBgReady_ && f_.titleDraw) {
+            hook("Hook: menu background", f_.titleDraw, &hookTitleDraw);
         }
         ok &= MH_ApplyQueued() == MH_OK;
         if (!ok) {
@@ -472,7 +492,12 @@ public:
         s.mapId = mapId_;
         if (installed_.empty()) return s;
         s.inMainMenu = g_.inTitle && *g_.inTitle && *g_.gameMode != 1;
-        s.levelIndex = static_cast<std::uint8_t>(std::clamp(*g_.levelIndex - 1, 0, int(net::kLevelNames.size()) - 1));
+        s.pauseMenuOpen = coopPauseMenuOpen_.load(std::memory_order_acquire) ||
+                          (menuLaunchReady_ && *g_.gameMode == 1 && (*g_.menuCurrent || *g_.menuNext)) ||
+                          (g_.promptCount && *g_.promptCount != 0);
+        s.levelIndex = (avengerActive_ && *g_.levelIndex == 1)
+            ? net::kAvengerLevelIndex
+            : static_cast<std::uint8_t>(std::clamp(*g_.levelIndex - 1, 0, int(net::kCampaignLevelCount) - 1));
         if (const auto* agent = currentAgent()) s.difficulty = static_cast<std::uint8_t>(std::clamp<int>(agent->difficulty, 0, 2));
         if (!levelReady() || !player()->sector) return s;
         s.loaded = true;
@@ -554,8 +579,33 @@ public:
         void* directory;
     };
 
+    void* engineAlloc(std::size_t bytes) const {
+        return reinterpret_cast<void* (*)(std::size_t)>(base_ + kEngineAllocRva)(bytes);
+    }
+
     void engineFree(void* memory) const {
         if (memory) reinterpret_cast<void (*)(void*, const char*, int)>(base_ + kEngineFreeRva)(memory, "df_coop", 0);
+    }
+
+    // Swaps slot 0 of g_levelNames between "SECBASE" and "AVENGER" (matching kexDarkVaultPlayable 0x17CE40)
+    // so the Vault's playable prototype level (already mounted in extras.gob) launches seamlessly.
+    bool setAvengerSlot(bool enable) {
+        if (enable == avengerActive_) return true;
+        if (!exactBuild_ || !mapId_.empty() || !g_.levelCount || *g_.levelCount < 1) return false;
+        auto** names = *reinterpret_cast<char***>(base_ + kLevelArrayRvas[1]);
+        if (!names) return false;
+        const char* target = enable ? "AVENGER" : "SECBASE";
+        const std::size_t len = std::strlen(target) + 1;
+        auto* copy = static_cast<char*>(engineAlloc(len));
+        if (!copy) return false;
+        std::memcpy(copy, target, len);
+        engineFree(names[0]);
+        names[0] = copy;
+        *reinterpret_cast<std::uint8_t*>(base_ + kVaultLevelFlagRva) = enable ? 1 : 0;
+        avengerActive_ = enable;
+        Logger::instance().write(LogLevel::info, enable ? "Vault level mounted: AVENGER (El Vengador)"
+                                                        : "Campaign slot 0 restored: SECBASE");
+        return true;
     }
 
     void freeArchive(GobArchive* archive) const {
@@ -569,7 +619,7 @@ public:
         engineFree(archive);
     }
 
-    void reloadLevelList() const {
+    void reloadLevelList() {
         const int count = *g_.levelCount;
         for (const auto rva : kLevelArrayRvas) {
             auto**& array = *reinterpret_cast<void***>(base_ + rva);
@@ -579,6 +629,8 @@ public:
             array = nullptr;
         }
         *g_.levelCount = 0;
+        *reinterpret_cast<std::uint8_t*>(base_ + kVaultLevelFlagRva) = 0;
+        avengerActive_ = false;
         reinterpret_cast<std::uint8_t (*)(std::uint64_t)>(base_ + kLoadLevelListRva)(0);
     }
 
@@ -586,7 +638,15 @@ public:
 
     bool loadLevel(std::uint8_t index, std::uint8_t difficulty) override {
         if (installed_.empty() || loading_ || index >= net::kLevelNames.size()) return false;
-        const int number = index + 1;
+        const bool wantAvenger = (index == net::kAvengerLevelIndex);
+        if (wantAvenger) {
+            if (!setAvengerSlot(true)) return false;
+            avengerLaunchPending_ = true;
+        } else if (avengerActive_) {
+            avengerLaunchPending_ = false;
+            setAvengerSlot(false);
+        }
+        const int number = wantAvenger ? 1 : (index + 1);
         const auto skill = static_cast<std::int8_t>(std::min<int>(difficulty, 2));
         if (*g_.gameMode != 1) return launchFromMenu(number, skill);
 
@@ -594,10 +654,12 @@ public:
         if (!player() || number > *g_.levelCount) return deferWarp(number);
         // Difficulty filters which objects the level loads, so set it first.
         if (auto* agent = currentAgent()) agent->difficulty = skill;
-        std::snprintf(text, sizeof text, "Level warp: %d -> %d, difficulty %d", *g_.levelIndex, number, int(skill));
+        std::snprintf(text, sizeof text, "Level warp: %d -> %d%s, difficulty %d", *g_.levelIndex, number,
+                      wantAvenger ? " (AVENGER)" : "", int(skill));
         Logger::instance().write(LogLevel::info, text);
         lastDeferredWarp_ = 0;
-        const bool naturalAdvance = g_.missionCompleted && *g_.missionCompleted != 0 && number == *g_.levelIndex + 1;
+        const bool naturalAdvance = !wantAvenger && !avengerActive_ && g_.missionCompleted &&
+                                    *g_.missionCompleted != 0 && number == *g_.levelIndex + 1;
         armSkips(!naturalAdvance);
         closeMenus(); // an open pause menu would keep the mission from ending
         if (!naturalAdvance) {
@@ -1152,11 +1214,41 @@ private:
         data(g_.pistol, menu::data::g_pistolOwned);
         data(g_.abortToMenu, menu::data::g_abortToMenu);
 
+        bool titleBg = code(f_.titleDraw, menu::pat::TitleDraw);
+        titleBg &= data(g_.rhi, menu::data::g_rhi);
+        titleBg &= data(g_.titleTexture, menu::data::g_titleTexture);
+
         // The layouts are only known for the analysed build.
         menuButtonReady_ = button && exactBuild_;
         menuLaunchReady_ = launch && exactBuild_;
+        titleBgReady_ = titleBg && launch && exactBuild_;
         status_.push_back({"Main menu button", menuButtonReady_, menuButtonReady_ ? "Resolved" : "Disabled"});
         status_.push_back({"Menu mission launch", menuLaunchReady_, menuLaunchReady_ ? "Resolved" : "Disabled"});
+        status_.push_back({"Menu background", titleBgReady_, titleBgReady_ ? "Resolved (clean menus)" : "Disabled"});
+    }
+
+    void resolveLivePause(const PatternScanner& scanner) {
+        auto optCode = [&](auto& out, const sdk::Pattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            if (!match) return false;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(const_cast<std::byte*>(match));
+            return true;
+        };
+        auto optData = [&](auto& out, const sdk::DataPattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            if (!match) return false;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(sdk::resolveData(match, p));
+            return true;
+        };
+        bool ok = true;
+        ok &= optCode(f_.audioPauseAll, sdk::pat::AudioPauseAll);
+        ok &= optCode(f_.audioResumeAll, sdk::pat::AudioResumeAll);
+        ok &= optCode(f_.playerReadInput, sdk::pat::PlayerReadInput);
+        ok &= optData(g_.playerFrozen, sdk::data::g_playerFrozen);
+        ok &= optData(g_.promptCount, sdk::data::g_promptCount);
+        livePauseReady_ = ok;
+        status_.push_back({"Co-op live pause & audio", livePauseReady_,
+                           livePauseReady_ ? "Resolved (simulation & audio stay live)" : "Disabled"});
     }
 
     void resolveAutomap(const PatternScanner& scanner) {
@@ -1634,6 +1726,8 @@ private:
         pendingWeapon_ = -1;
         startSector_ = -1;
         missionCompleteNotified_ = false;
+        coopPauseMenuOpen_.store(false, std::memory_order_release);
+        skippedAudioPauses_.store(0, std::memory_order_release);
         publishAutomap(true);
     }
 
@@ -1667,6 +1761,7 @@ private:
             startPos_ = obj->pos;
             startSector_ = sectorIndex(obj->sector);
         }
+        if (avengerActive_) avengerLaunchPending_ = false;
         tablesBuilt_ = true;
         char text[128];
         std::snprintf(text, sizeof text, "Level tables: %zu enemies, %d elevators, %zu generators, %d sectors",
@@ -1743,7 +1838,7 @@ private:
             if (pendingWeapon_ >= 0) f_.playerRequestWeapon(std::exchange(pendingWeapon_, -1));
             if (g_.missionCompleted && *g_.missionCompleted && !missionCompleteNotified_) {
                 missionCompleteNotified_ = true;
-                if (inSession()) showHudMessage("MISSION COMPLETE! Host: press F9 -> Next Mission");
+                if (inSession()) showHudMessage("MISION COMPLETADA - PULSA ENTER CUANDO ESTES LISTO");
             }
             if (const int req = pendingAutomapOpen_.exchange(-1, std::memory_order_acq_rel);
                 req >= 0 && automapReady_ && exactBuild_) {
@@ -1777,7 +1872,23 @@ private:
                 openPanel(sdk::menu::kMainMenuPanelId);
             }
             // Back on the title screen with no launch pending: a request was abandoned.
-            if (b.skipsArmed_ && b.menuLaunchReady_ && *b.g_.inTitle && !*b.g_.menuStartLevel) b.restoreSkips();
+            if (b.menuLaunchReady_ && *b.g_.inTitle && !*b.g_.menuStartLevel) {
+                if (b.skipsArmed_) b.restoreSkips();
+                if (b.avengerActive_ && !b.avengerLaunchPending_ && *b.g_.gameMode != 1) b.setAvengerSlot(false);
+            }
+            // In co-op, opening the native Esc pause menu or a prompt must NOT pause the world
+            // simulation (host doors, switches, elevators, enemies, peer sync) or pause audio.
+            // Keep g_paused = 0 so the game thread runs live, while hookPlayerReadInput gates local controls.
+            const bool pdaOpen = b.g_.pdaActive && *b.g_.pdaActive != 0;
+            const bool nativeMenuOpen = (b.menuLaunchReady_ && (*b.g_.menuCurrent || *b.g_.menuNext)) ||
+                                        (b.g_.promptCount && *b.g_.promptCount != 0);
+            const bool keepLive = b.inSession() && *b.g_.gameMode == 1 && !pdaOpen && nativeMenuOpen;
+            b.coopPauseMenuOpen_.store(keepLive, std::memory_order_release);
+            if (keepLive && *b.g_.paused != 0) {
+                *b.g_.paused = 0;
+            }
+        } else {
+            b.coopPauseMenuOpen_.store(false, std::memory_order_release);
         }
         // Menus, briefings and pause only: the game thread never ticks us there.
         if (!b.installed_.empty() && !b.loading_ &&
@@ -1785,6 +1896,142 @@ private:
             b.mainTick();
         }
         return b.f_.kexGameTick(self);
+    }
+
+    static void hookAudioPauseAll() {
+        auto& b = *g_bridge;
+        if (!b.installed_.empty() && !b.loading_ && b.inSession() && *b.g_.gameMode == 1) {
+            b.skippedAudioPauses_.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+        b.f_.audioPauseAll();
+    }
+
+    static std::filesystem::path gameDirectory() {
+        wchar_t path[MAX_PATH]{};
+        const auto len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return {};
+        return std::filesystem::path(path).parent_path();
+    }
+
+    // Uploads the logo/ship-free starfield background once through KEX's renderer-agnostic RHI
+    // (works in both DirectX 11 and Vulkan, using the exact same pixels as the Multiplayer UI).
+    void* ensureCleanTitleRhi(std::byte* origTex) {
+        void* rhi = g_.rhi ? *g_.rhi : nullptr;
+        if (!rhi || !origTex) return nullptr;
+        if (cleanTitleRhi_ && cleanTitleRhiOwner_ == rhi) return cleanTitleRhi_;
+        if (cleanTitleRhiFailed_ && cleanTitleRhiOwner_ == rhi) return nullptr;
+
+        cleanTitleRhiOwner_ = rhi;
+        cleanTitleRhi_ = nullptr;
+        cleanTitleRhiFailed_ = true;
+
+        const auto origFormat = *reinterpret_cast<const std::uint32_t*>(origTex + 0x4C);
+        if (origFormat != 1u && origFormat != 0u) {
+            Logger::instance().write(LogLevel::warning,
+                "Unexpected TitleScreen texture format (" + std::to_string(origFormat) + "); keeping native background");
+            return nullptr;
+        }
+
+        const auto img = ui::loadCleanTitleRgba(gameDirectory());
+        if (!img.valid()) {
+            Logger::instance().write(LogLevel::warning, "Could not build clean menu background from DarkEX.kpf");
+            return nullptr;
+        }
+
+        std::vector<std::uint8_t> rgb;
+        const void* pixelData = img.pixels.data();
+        if (origFormat == 0u) {
+            const std::size_t count = std::size_t(img.width) * std::size_t(img.height);
+            rgb.resize(count * 3);
+            for (std::size_t i = 0; i < count; ++i) {
+                rgb[i * 3 + 0] = img.pixels[i * 4 + 0];
+                rgb[i * 3 + 1] = img.pixels[i * 4 + 1];
+                rgb[i * 3 + 2] = img.pixels[i * 4 + 2];
+            }
+            pixelData = rgb.data();
+        }
+
+        using GetSamplerFn = void* (*)(void* rhi, const void* samplerDesc);
+        using CreateTextureFn = void* (*)(
+            void* rhi, const void* data, std::uint32_t type, void* sampler,
+            std::uint32_t format, std::uint32_t flags,
+            std::uint32_t width, std::uint32_t height,
+            std::uint32_t depth, std::uint32_t samples,
+            std::uint32_t mipLevels, std::uint32_t arrayLayers);
+
+        auto* vtbl = *reinterpret_cast<void***>(rhi);
+        const auto getSampler = reinterpret_cast<GetSamplerFn>(vtbl[0x60 / sizeof(void*)]);
+        const auto createTexture = reinterpret_cast<CreateTextureFn>(vtbl[0x58 / sizeof(void*)]);
+        void* sampler = getSampler(rhi, origTex + 0x40);
+        void* created = createTexture(rhi, pixelData, 2u, sampler, origFormat, 0u,
+                                      img.width, img.height, 1u, 1u, 1u, 1u);
+        if (!created) {
+            Logger::instance().write(LogLevel::warning, "KEX RHI CreateTexture failed for clean menu background");
+            return nullptr;
+        }
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(static_cast<std::byte*>(created) + 8));
+        cleanTitleRhi_ = created;
+        cleanTitleRhiFailed_ = false;
+        Logger::instance().write(LogLevel::info,
+            "Clean menu background uploaded (" + std::to_string(img.width) + "x" +
+            std::to_string(img.height) + ", fmt " + std::to_string(origFormat) + ")");
+        return cleanTitleRhi_;
+    }
+
+    static void hookTitleDraw() {
+        auto& b = *g_bridge;
+        if (b.installed_.empty() || !b.titleBgReady_ || !b.g_.titleTexture || !*b.g_.titleTexture) {
+            b.f_.titleDraw();
+            return;
+        }
+        // Keep the untouched original TitleScreen.png (with logo and Moldy Crow) on the initial
+        // "Press any key" screen; swap to the clean starfield background on every menu panel.
+        const bool inMenu = (b.g_.promptCount && *b.g_.promptCount != 0) ||
+                            (b.g_.menuCurrent && *b.g_.menuCurrent != nullptr) ||
+                            (b.g_.menuNext && *b.g_.menuNext != nullptr);
+        if (!inMenu) {
+            b.f_.titleDraw();
+            return;
+        }
+        auto* tex = *b.g_.titleTexture;
+        void* cleanRhi = b.ensureCleanTitleRhi(tex);
+        if (!cleanRhi) {
+            b.f_.titleDraw();
+            return;
+        }
+        auto** rhiSlot = reinterpret_cast<void**>(tex + 0x30);
+        void* origRhi = *rhiSlot;
+        *rhiSlot = cleanRhi;
+        b.f_.titleDraw();
+        *rhiSlot = origRhi;
+    }
+
+    static void hookAudioResumeAll() {
+        auto& b = *g_bridge;
+        int cur = b.skippedAudioPauses_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (b.skippedAudioPauses_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                return;
+            }
+        }
+        b.f_.audioResumeAll();
+    }
+
+    static void hookPlayerReadInput() {
+        auto& b = *g_bridge;
+        if (!b.installed_.empty() && !b.loading_ && b.coopPauseMenuOpen_.load(std::memory_order_acquire) &&
+            b.g_.playerFrozen) {
+            // Suppress local movement/shooting/use while navigating the Esc pause menu in live co-op,
+            // without touching g_paused (so the game thread & INF world events keep ticking uninterrupted).
+            const std::uint8_t prev = *b.g_.playerFrozen;
+            *b.g_.playerFrozen = 1;
+            if (b.g_.inputBits) *b.g_.inputBits = 0;
+            b.f_.playerReadInput();
+            *b.g_.playerFrozen = prev;
+            return;
+        }
+        b.f_.playerReadInput();
     }
 
     static void hookPlayerUpdateMovement() {
@@ -2048,12 +2295,15 @@ private:
     std::vector<void*> installed_;
     std::vector<HookStatus> status_;
 
-    std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{};
+    std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{}, coopPauseMenuOpen_{};
+    std::atomic<int> skippedAudioPauses_{0};
     std::atomic<int> pendingAutomapOpen_{-1};
     std::atomic<std::int32_t> pendingAutomapZoom_{0};
     std::atomic<DWORD> gameThread_{}; // set only while gameTick runs
     std::atomic<DWORD> mainThread_{}; // KEX main thread, from its tick
-    bool menuButtonReady_{}, menuLaunchReady_{}, automapReady_{};
+    bool menuButtonReady_{}, menuLaunchReady_{}, titleBgReady_{}, automapReady_{}, livePauseReady_{};
+    void *cleanTitleRhi_{}, *cleanTitleRhiOwner_{};
+    bool cleanTitleRhiFailed_{};
     mutable std::mutex automapMutex_;
     AutomapSnapshot publishedAutomap_;
     std::mutex callbackMutex_;
@@ -2062,6 +2312,7 @@ private:
     std::string mapId_;
     GobArchive* startupArchive_{};
     std::uint8_t startupModFlag_{};
+    bool avengerActive_{}, avengerLaunchPending_{};
     std::uint8_t savedSkipBriefing_{}, savedCutscenes_{};
     int suppress_{};
     std::optional<net::Rules> rules_;

@@ -73,6 +73,7 @@ public:
     bool startMatch(bool force = false);
     bool returnToLobby();
     bool joinMatch();
+    bool reportMissionComplete();
     bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1, MapRef map = {});
     bool disconnect(std::string reason = "Left session");
     [[nodiscard]] SessionView view() const;
@@ -87,7 +88,8 @@ private:
     };
     struct KickCommand { std::uint8_t id; std::string reason; };
     struct SendCommand { Message message; std::uint64_t epoch; std::uint32_t generation; };
-    using Command = std::variant<SendCommand, KickCommand>;
+    struct MissionCompleteCommand { std::uint64_t epoch; std::uint32_t generation; };
+    using Command = std::variant<SendCommand, KickCommand, MissionCompleteCommand>;
 
     void publish();
     void emit(const Message& message);
@@ -105,6 +107,8 @@ private:
     void remove(std::uint8_t id, std::string reason, bool sendKick);
     void applyLevel(LevelChange level);
     void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map);
+    void evaluateMissionAdvance();
+    void completeMissionAdvance();
     void applyPlayer(const PlayerState& state);
     void dispatch(Message message, std::uint8_t sender, bool hostSide);
     void discoveryTick();
@@ -130,7 +134,7 @@ private:
     Identity identity_;
     std::uint16_t gamePort_{};
     std::uint32_t joinNonce_{}, nextNonce_{}, discoveryNonce_{}, nextIncarnation_{};
-    std::uint64_t now_{}, startedAt_{}, lastDiscovery_{}, nextLobby_{}, closingAt_{};
+    std::uint64_t now_{}, startedAt_{}, lastDiscovery_{}, nextLobby_{}, closingAt_{}, advanceDeadlineMs_{};
     bool firstTick_{true}, joinSent_{}, receivedLobby_{};
 };
 } // namespace df::net

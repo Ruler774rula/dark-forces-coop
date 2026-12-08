@@ -483,7 +483,7 @@ TEST("protocol v2 lobby workflow keeps profiles, readiness and rules live until 
     lobby.drive(400);
     CHECK(lobby.host->session->view().lobby.rules == liveRules);
     CHECK_EQ(lobby.host->session->view().lobby.levelIndex, 9);
-    CHECK_FALSE(lobby.host->session->updateLobbyConfig(Rules{}, 14, 1));
+    CHECK_FALSE(lobby.host->session->updateLobbyConfig(Rules{}, static_cast<std::uint8_t>(kLevelNames.size()), 1));
     CHECK_FALSE(lobby.host->session->updateLobbyConfig(Rules{}, 0, 3));
 
     // Only the host may drive match control.
@@ -651,6 +651,81 @@ TEST("returning to the lobby clears readiness and allows a fresh match") {
         CHECK(client->session->view().lobby.inMatch);
         CHECK(client->session->view().matchJoined);
         CHECK_EQ(client->session->view().level.sessionGeneration, generation + 2);
+    }
+}
+
+TEST("mission complete ready vote advances immediately when all ready, after 30s at >=50%, and returns to lobby after Arc Hammer") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"), {}, 0, 1);
+    lobby.addClient(identity("P2"));
+    lobby.addClient(identity("P3"));
+    lobby.addClient(identity("P4"));
+    lobby.drive(1400);
+    for (const auto& c : lobby.clients) REQUIRE(c->session->view().connected());
+    REQUIRE(lobby.host->session->startMatch(true));
+    lobby.drive(900);
+    REQUIRE_EQ(lobby.host->session->view().level.levelIndex, 0);
+
+    // Host reports mission 0 complete: all 4 players start unready, no countdown yet.
+    REQUIRE(lobby.host->session->reportMissionComplete());
+    lobby.drive(500);
+    CHECK(lobby.host->session->view().lobby.missionComplete);
+    CHECK_EQ(lobby.host->session->view().lobby.advanceCountdownSec, 0);
+    for (const auto& c : lobby.clients) CHECK(c->session->view().lobby.missionComplete);
+
+    // 1 of 4 ready (< 50%): countdown must NOT start even after 35s.
+    CHECK(lobby.clients[0]->session->setLobbyReady(true));
+    lobby.drive(35000);
+    CHECK_EQ(lobby.host->session->view().level.levelIndex, 0);
+    CHECK_EQ(lobby.host->session->view().lobby.advanceCountdownSec, 0);
+
+    // 2 of 4 ready (50%): 30s countdown starts!
+    CHECK(lobby.host->session->setLobbyReady(true));
+    lobby.drive(600);
+    CHECK_GT(lobby.host->session->view().lobby.advanceCountdownSec, 25);
+    CHECK_LE(lobby.host->session->view().lobby.advanceCountdownSec, 30);
+
+    // Dropping back to 1 of 4 cancels the countdown.
+    CHECK(lobby.host->session->setLobbyReady(false));
+    lobby.drive(600);
+    CHECK_EQ(lobby.host->session->view().lobby.advanceCountdownSec, 0);
+
+    // Re-reaching 2 of 4 starts a fresh 30s countdown; advancing 31s transitions everyone to Mission 1!
+    CHECK(lobby.host->session->setLobbyReady(true));
+    lobby.drive(31000);
+    CHECK(lobby.host->session->view().lobby.inMatch);
+    CHECK_FALSE(lobby.host->session->view().lobby.missionComplete);
+    CHECK_EQ(lobby.host->session->view().lobby.advanceCountdownSec, 0);
+    CHECK_EQ(lobby.host->session->view().level.levelIndex, 1);
+    for (const auto& c : lobby.clients) {
+        CHECK(c->session->view().lobby.inMatch);
+        CHECK_EQ(c->session->view().level.levelIndex, 1);
+    }
+
+    // All 4 players ready on Mission 1 -> immediate advance to Mission 2 without waiting 30s.
+    REQUIRE(lobby.host->session->reportMissionComplete());
+    lobby.drive(400);
+    CHECK(lobby.host->session->setLobbyReady(true));
+    for (const auto& c : lobby.clients) CHECK(c->session->setLobbyReady(true));
+    lobby.drive(700);
+    CHECK(lobby.host->session->view().lobby.inMatch);
+    CHECK_EQ(lobby.host->session->view().level.levelIndex, 2);
+    for (const auto& c : lobby.clients) CHECK_EQ(c->session->view().level.levelIndex, 2);
+
+    // Last campaign level (Arc Hammer, index 13): completing the ready vote returns everyone to the lobby!
+    REQUIRE(lobby.host->session->changeLevel(13, 1));
+    lobby.drive(700);
+    REQUIRE_EQ(lobby.host->session->view().level.levelIndex, 13);
+    REQUIRE(lobby.host->session->reportMissionComplete());
+    lobby.drive(400);
+    CHECK(lobby.host->session->setLobbyReady(true));
+    for (const auto& c : lobby.clients) CHECK(c->session->setLobbyReady(true));
+    lobby.drive(800);
+    CHECK_FALSE(lobby.host->session->view().lobby.inMatch);
+    CHECK_FALSE(lobby.host->session->view().lobby.missionComplete);
+    for (const auto& c : lobby.clients) {
+        CHECK_FALSE(c->session->view().lobby.inMatch);
+        CHECK_FALSE(c->session->view().matchJoined);
     }
 }
 

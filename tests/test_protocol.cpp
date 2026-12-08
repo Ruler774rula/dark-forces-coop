@@ -245,7 +245,7 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kHostId, std::uint8_t{0});
     CHECK_EQ(kNoPlayer, std::uint8_t{255});
     CHECK_EQ(kSprites.size(), std::size_t{8});
-    CHECK_EQ(kLevelNames.size(), std::size_t{14});
+    CHECK_EQ(kLevelNames.size(), std::size_t{15});
     CHECK_EQ(std::variant_size_v<Message>, std::size_t{28});
     CHECK_EQ(samples().size(), std::variant_size_v<Message>);
     static_assert(std::variant_size_v<Message> == 28, "one sample per message variant");
@@ -424,10 +424,11 @@ TEST("protocol v2 fields are validated individually") {
     EXPECT_REJECT_AT(config, 14, 2);  // weaponStay
     EXPECT_REJECT_AT(config, 15, 2);  // sharedKeys
     EXPECT_REJECT_AT(config, 16, 61); // respawnDelaySec
-    EXPECT_REJECT_AT(config, 17, 14); // level index past the table
+    EXPECT_ACCEPT_AT(config, 17, kAvengerLevelIndex); // El Vengador (Vault bonus level)
+    EXPECT_REJECT_AT(config, 17, kLevelNames.size()); // level index past the table
     EXPECT_REJECT_AT(config, 18, 3);  // difficulty
     EXPECT_ACCEPT_AT(config, 18, 2);
-    CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 14, 0}}).empty());
+    CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, static_cast<std::uint8_t>(kLevelNames.size()), 0}}).empty());
     CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 0, 3}}).empty());
 }
 
@@ -640,7 +641,7 @@ TEST("encoding rejects oversized strings, arrays and out-of-range fields") {
     CHECK(encode({0, JoinAccept{1, kHostId}}).empty());
     CHECK(encode({0, JoinAccept{1, static_cast<std::uint8_t>(kMaxPlayers)}}).empty());
     CHECK(encode({0, LevelChange{0, 1, 0, "Secret Base"}}).empty()); // generation must be non-zero
-    CHECK(encode({0, LevelChange{14, 1, 1, "Too Far"}}).empty());
+    CHECK(encode({0, LevelChange{static_cast<std::uint8_t>(kLevelNames.size()), 1, 1, "Too Far"}}).empty());
     CHECK(encode({0, LevelChange{0, 3, 1, "Secret Base"}}).empty());
     auto badLobby = fullLobby();
     badLobby.rules.maxPlayers = 1;
@@ -750,7 +751,7 @@ TEST("decoder rejects out-of-range player ids, enums, bools and limits") {
 
     const auto level = encoded(LevelChange{13, 2, 1, "Arc Hammer"});
     REQUIRE(level.size() > 18);
-    EXPECT_REJECT_AT(level, 11, 14); // level index past the table
+    EXPECT_REJECT_AT(level, 11, kLevelNames.size()); // level index past the table
     EXPECT_REJECT_AT(level, 12, 3);  // difficulty
     auto zeroGeneration = level;
     zeroGeneration[13] = 0;
@@ -822,7 +823,7 @@ TEST("decoder rejects out-of-range player ids, enums, bools and limits") {
     zeroPort[17] = 0;
     zeroPort[18] = 0;
     CHECK_FALSE(decode(zeroPort).has_value());
-    EXPECT_REJECT_AT(pong, 19, 14); // level index
+    EXPECT_REJECT_AT(pong, 19, kLevelNames.size()); // level index
     EXPECT_REJECT_AT(pong, 21, 9);  // max players
     EXPECT_REJECT_AT(pong, 20, 9);  // player count above max players
 }

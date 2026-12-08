@@ -139,7 +139,7 @@ void CoopSession::reset() {
     persistentItems_.clear();
     firstTick_ = true;
     joinSent_ = receivedLobby_ = false;
-    now_ = startedAt_ = nextLobby_ = lastDiscovery_ = closingAt_ = 0;
+    now_ = startedAt_ = nextLobby_ = lastDiscovery_ = closingAt_ = advanceDeadlineMs_ = 0;
     (void)commands_.drain();
     (void)events_.drain();
     pendingEvents_.clear();
@@ -175,6 +175,16 @@ void CoopSession::tick(std::uint64_t nowMs) {
             if (send->epoch == state_.epoch && (send->generation == state_.level.sessionGeneration ||
                                               std::holds_alternative<Disconnect>(send->message))) {
                 handleLocal(std::move(send->message));
+            }
+        } else if (auto* mc = std::get_if<MissionCompleteCommand>(&command)) {
+            if (state_.mode == SessionMode::hosting && mc->epoch == state_.epoch &&
+                mc->generation == state_.level.sessionGeneration && state_.lobby.inMatch &&
+                !state_.lobby.missionComplete) {
+                state_.lobby.missionComplete = true;
+                state_.lobby.advanceCountdownSec = 0;
+                advanceDeadlineMs_ = 0;
+                for (auto& slot : state_.lobby.slots) slot.lobbyReady = false;
+                updateLobby();
             }
         } else if (state_.mode == SessionMode::hosting) {
             auto& kick = std::get<KickCommand>(command);
@@ -223,6 +233,14 @@ bool CoopSession::joinMatch() {
     const auto current = view();
     return current.mode == SessionMode::client && current.lobby.inMatch &&
         send(JoinMatch{}, current.epoch, current.level.sessionGeneration);
+}
+
+bool CoopSession::reportMissionComplete() {
+    std::scoped_lock lock(viewMutex_);
+    if (published_.mode != SessionMode::hosting || !published_.lobby.inMatch || published_.lobby.missionComplete) {
+        return false;
+    }
+    return commands_.push(MissionCompleteCommand{published_.epoch, published_.level.sessionGeneration});
 }
 
 bool CoopSession::changeLevel(std::uint8_t index, std::uint8_t difficulty, MapRef map) {
@@ -331,6 +349,7 @@ void CoopSession::admit(Endpoint endpoint, const JoinRequest& request) {
     updateLobby();
     for (const auto& item : persistentItems_) sendTo(endpoint, item);
     logStatus(request.identity.name + " joined slot " + std::to_string(id));
+    if (state_.lobby.inMatch && state_.lobby.missionComplete) evaluateMissionAdvance();
 }
 
 void CoopSession::remove(std::uint8_t id, std::string reason, bool sendKick) {
@@ -341,6 +360,7 @@ void CoopSession::remove(std::uint8_t id, std::string reason, bool sendKick) {
     playerSeqs_[id].reset();
     state_.lobby.slots[id] = {};
     updateLobby();
+    if (state_.lobby.inMatch && state_.lobby.missionComplete) evaluateMissionAdvance();
 }
 
 void CoopSession::handle(ReceivedPacket packet) {
@@ -453,14 +473,66 @@ void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t diff
     state_.lobby.levelIndex = index;
     state_.lobby.difficulty = difficulty;
     state_.lobby.map = map;
+    state_.lobby.missionComplete = false;
+    state_.lobby.advanceCountdownSec = 0;
+    advanceDeadlineMs_ = 0;
     if (!inMatch) {
+        state_.lobby.slots[kHostId].lobbyReady = true;
         for (std::size_t id = 1; id < kMaxPlayers; ++id) state_.lobby.slots[id].lobbyReady = false;
+    } else {
+        for (auto& slot : state_.lobby.slots) slot.lobbyReady = false;
     }
     auto generation = state_.level.sessionGeneration + 1;
     if (!generation) ++generation;
     applyLevel({index, difficulty, generation, levelTitle(index, map), map});
     broadcast(state_.level);
     updateLobby();
+}
+
+void CoopSession::completeMissionAdvance() {
+    if (state_.mode != SessionMode::hosting || !state_.lobby.inMatch) return;
+    const bool hasNextCampaign = !state_.lobby.map.custom() &&
+        static_cast<std::size_t>(state_.lobby.levelIndex) + 1 < kCampaignLevelCount;
+    if (hasNextCampaign) {
+        transition(true, static_cast<std::uint8_t>(state_.lobby.levelIndex + 1), state_.lobby.difficulty, {});
+    } else {
+        transition(false, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map);
+    }
+}
+
+void CoopSession::evaluateMissionAdvance() {
+    if (state_.mode != SessionMode::hosting || !state_.lobby.inMatch || !state_.lobby.missionComplete) return;
+    std::size_t total{}, ready{};
+    for (const auto& slot : state_.lobby.slots) {
+        if (!slot.occupied) continue;
+        ++total;
+        if (slot.lobbyReady) ++ready;
+    }
+    if (total == 0) return;
+    if (ready == total) {
+        completeMissionAdvance();
+        return;
+    }
+    if (ready * 2 >= total) {
+        constexpr std::uint64_t kCountdownMs = 30000;
+        if (advanceDeadlineMs_ == 0) advanceDeadlineMs_ = now_ + kCountdownMs;
+        if (now_ >= advanceDeadlineMs_) {
+            completeMissionAdvance();
+            return;
+        }
+        const auto remSec = static_cast<std::uint8_t>(
+            std::clamp<std::uint64_t>((advanceDeadlineMs_ - now_ + 999) / 1000, 1, 30));
+        if (remSec != state_.lobby.advanceCountdownSec) {
+            state_.lobby.advanceCountdownSec = remSec;
+            updateLobby();
+        }
+    } else {
+        advanceDeadlineMs_ = 0;
+        if (state_.lobby.advanceCountdownSec != 0) {
+            state_.lobby.advanceCountdownSec = 0;
+            updateLobby();
+        }
+    }
 }
 
 void CoopSession::applyPlayer(const PlayerState& state) {
@@ -478,9 +550,16 @@ void CoopSession::dispatch(Message message, std::uint8_t sender, bool hostSide) 
     bool accepted = std::visit([&](auto& event) -> bool {
         using T = std::decay_t<decltype(event)>;
         if constexpr (std::is_same_v<T, SetLobbyReady>) {
-            if (hostSide && sender != kHostId && !state_.lobby.inMatch) {
-                state_.lobby.slots[sender].lobbyReady = event.ready;
-                updateLobby();
+            if (hostSide) {
+                if (!state_.lobby.inMatch && sender != kHostId) {
+                    state_.lobby.slots[sender].lobbyReady = event.ready;
+                    updateLobby();
+                } else if (state_.lobby.inMatch && state_.lobby.missionComplete &&
+                           sender < kMaxPlayers && state_.lobby.slots[sender].occupied) {
+                    state_.lobby.slots[sender].lobbyReady = event.ready;
+                    updateLobby();
+                    evaluateMissionAdvance();
+                }
             }
             return false;
         } else if constexpr (std::is_same_v<T, UpdateProfile>) {
@@ -595,7 +674,14 @@ void CoopSession::handleLocal(Message message) {
         if (!hosting && state_.lobby.inMatch) state_.matchJoined = true;
         return;
     }
-    if (std::holds_alternative<SetLobbyReady>(message) || std::holds_alternative<UpdateProfile>(message)) {
+    if (std::holds_alternative<SetLobbyReady>(message)) {
+        const bool canVote = !state_.lobby.inMatch || state_.lobby.missionComplete;
+        if (!canVote || encode({0, message}).empty()) return;
+        if (hosting) dispatch(std::move(message), id, true);
+        else sendTo(server_, message);
+        return;
+    }
+    if (std::holds_alternative<UpdateProfile>(message)) {
         if (state_.lobby.inMatch || encode({0, message}).empty()) return;
         if (hosting) dispatch(std::move(message), id, true);
         else sendTo(server_, message);
@@ -722,6 +808,9 @@ void CoopSession::timers() {
                 member.pingNonce = ++nextNonce_;
                 sendTo(member.endpoint, Ping{member.pingNonce});
             }
+        }
+        if (state_.lobby.inMatch && state_.lobby.missionComplete) {
+            evaluateMissionAdvance();
         }
         if (now_ >= nextLobby_) {
             nextLobby_ = now_ + 1000;

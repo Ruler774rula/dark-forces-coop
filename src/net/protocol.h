@@ -22,8 +22,10 @@ inline constexpr std::array kLevelNames{
     "Secret Base", "Talay: Tak Base", "Anoat City", "Research Facility",
     "Gromas Mines", "Detention Center", "Ramsees Hed", "Robotics Facility",
     "Nar Shaddaa", "Jabba's Ship", "Imperial City", "Fuel Station",
-    "Executor", "Arc Hammer"
+    "Executor", "Arc Hammer", "The Avenger"
 };
+inline constexpr std::uint8_t kCampaignLevelCount = 14;
+inline constexpr std::uint8_t kAvengerLevelIndex = 14;
 
 using Fixed = std::int32_t;
 using Angle = std::uint16_t;
@@ -80,6 +82,8 @@ struct LobbyState {
     bool inMatch{};
     std::uint8_t levelIndex{}, difficulty{1};
     MapRef map{};
+    bool missionComplete{};
+    std::uint8_t advanceCountdownSec{}; // 0 = inactive, 1..30 = auto-advance countdown
 };
 struct LevelChange {
     std::uint8_t levelIndex{}, difficulty{};
