@@ -16,6 +16,7 @@ struct LocalPlayerSnapshot {
     net::PlayerState player;
     bool loading{};
     std::uint64_t levelInstance{}; // Changes when the engine replaces the level object store.
+    bool missionComplete{};
 };
 struct RemotePlayerVisual {
     net::Identity identity;

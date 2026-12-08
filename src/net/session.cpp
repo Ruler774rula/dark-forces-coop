@@ -561,9 +561,26 @@ void CoopSession::discoveryTick() {
             discovery_->send(datagram->from, bytes);
         } else if (auto* pong = std::get_if<DiscoveryPong>(&packet->message);
                    pong && pong->nonce == discoveryNonce_ && pong->protocolVersion == kProtocolVersion) {
+            constexpr std::uint32_t kLoopbackIp = 0x7F000001u;
             Endpoint endpoint{datagram->from.ip, pong->gamePort};
-            const auto entry = std::find_if(state_.games.begin(), state_.games.end(),
+            auto entry = std::find_if(state_.games.begin(), state_.games.end(),
                 [&](const DiscoveredGame& game) { return game.endpoint == endpoint; });
+            if (entry == state_.games.end()) {
+                // Dedupe loopback alias (127.0.0.1) against a real LAN interface for the same host.
+                const auto alias = std::find_if(state_.games.begin(), state_.games.end(),
+                    [&](const DiscoveredGame& game) {
+                        return game.endpoint.port == endpoint.port &&
+                               game.info.serverName == pong->serverName &&
+                               (game.endpoint.ip == kLoopbackIp) != (endpoint.ip == kLoopbackIp);
+                    });
+                if (alias != state_.games.end()) {
+                    if (endpoint.ip == kLoopbackIp) {
+                        alias->lastSeen = now_;
+                        continue;
+                    }
+                    entry = alias; // Upgrade loopback entry to the real LAN IP.
+                }
+            }
             DiscoveredGame game{endpoint, std::move(*pong), latency(now_ - lastDiscovery_), now_};
             if (entry != state_.games.end()) *entry = std::move(game);
             else if (state_.games.size() < 64) state_.games.push_back(std::move(game));

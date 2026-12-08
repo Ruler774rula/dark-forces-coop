@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <MinHook.h>
@@ -19,8 +20,14 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
+#include <thread>
 #include <utility>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -108,6 +115,9 @@ public:
         std::snprintf(address_, sizeof(address_), "%s", config_.lastIp.c_str());
         hostPort_ = joinPort_ = config_.port;
         tint_ = color(config_.identity.color);
+        if (const char* ctrl = std::getenv("DF_COOP_CONTROL_FILE"); ctrl && *ctrl) {
+            controlPath_ = ctrl;
+        }
     }
 
     bool install() {
@@ -134,11 +144,13 @@ public:
             return false;
         }
         Logger::instance().write(LogLevel::info, "D3D11 Present and ResizeBuffers hooks installed");
+        companionThread_ = std::thread([this] { runCompanionFallback(); });
         return true;
     }
 
     void shutdown() {
         rendering_.store(false, std::memory_order_release);
+        if (companionThread_.joinable()) companionThread_.join();
         if (installed_) {
             MH_QueueDisableHook(targets_.present);
             MH_QueueDisableHook(targets_.resize);
@@ -151,13 +163,17 @@ public:
     }
 
 private:
+    static inline thread_local bool inCompanionPresent_{};
+
     static HRESULT STDMETHODCALLTYPE onPresent(IDXGISwapChain* chain, UINT sync, UINT flags) {
         auto* self = active_.load(std::memory_order_acquire);
-        if (self && self->rendering_.load(std::memory_order_acquire) && !(flags & DXGI_PRESENT_TEST)) {
+        if (self && !inCompanionPresent_ && self->rendering_.load(std::memory_order_acquire) &&
+            !(flags & DXGI_PRESENT_TEST)) {
+            self->nativePresentSeen_.store(true, std::memory_order_release);
             self->draw(chain);
         }
         const auto result = realPresent_(chain, sync, flags);
-        if (self && (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
+        if (self && !inCompanionPresent_ && (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
             std::scoped_lock lock(self->renderMutex_);
             if (self->chain_ == chain) self->releaseGraphics();
         }
@@ -201,6 +217,10 @@ private:
                 if (msg == WM_KEYDOWN && (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
                     self->visible_.store(!self->visible_.load());
                 }
+                return 0;
+            }
+            if (msg == WM_KEYDOWN && w == VK_F11 && (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
+                self->f11Capture_.store(true, std::memory_order_release);
                 return 0;
             }
             const bool keyboard = (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_IME_COMPOSITION;
@@ -292,6 +312,406 @@ private:
         chain_ = nullptr;
     }
 
+    void pollControlFile() {
+        if (controlPath_.empty()) return;
+        std::error_code ec;
+        if (!std::filesystem::exists(controlPath_, ec)) return;
+        std::ifstream in(controlPath_);
+        if (!in) return;
+        std::string line;
+        std::vector<std::string> lines;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) lines.push_back(line);
+        }
+        in.close();
+        std::filesystem::remove(controlPath_, ec);
+        for (const auto& cmd : lines) {
+            std::istringstream ss(cmd);
+            std::string verb;
+            ss >> verb;
+            if (verb == "menu") {
+                int v = 1;
+                ss >> v;
+                visible_.store(v != 0, std::memory_order_release);
+            } else if (verb == "tab") {
+                int t = 0;
+                ss >> t;
+                requestedTab_ = t;
+            } else if (verb == "host") {
+                int port = hostPort_;
+                ss >> port;
+                hostPort_ = std::clamp(port, 1, 65535);
+                readProfile();
+                const auto local = manager_.local();
+                const std::uint8_t level = local.loaded ? local.levelIndex : 0;
+                const std::uint8_t diff = local.loaded ? local.difficulty : 1;
+                if (session_.host(static_cast<std::uint16_t>(hostPort_), config_.identity, config_.rules, level, diff)) {
+                    session_.startWorker();
+                    Logger::instance().write(LogLevel::info, "Control command started host on port " + std::to_string(hostPort_));
+                }
+            } else if (verb == "chat") {
+                std::string text;
+                std::getline(ss >> std::ws, text);
+                if (!text.empty()) session_.send(net::ChatMessage{0, text});
+            } else if (verb == "capture") {
+                std::string path;
+                std::getline(ss >> std::ws, path);
+                if (!path.empty()) pendingCapturePath_ = path;
+            } else if (verb == "warp") {
+                int lvl = 0;
+                ss >> lvl;
+                if (lvl >= 0 && lvl < static_cast<int>(net::kLevelNames.size())) {
+                    const auto local = manager_.local();
+                    session_.changeLevel(static_cast<std::uint8_t>(lvl), local.loaded ? local.difficulty : 1);
+                }
+            } else if (verb == "keydown" || verb == "keyup" || verb == "key") {
+                int sc = 0, sym = 0;
+                ss >> sc >> sym;
+                if (auto* sdl = GetModuleHandleW(L"SDL2.dll")) {
+                    using PushEventFn = int (*)(void*);
+                    using GetTicksFn = std::uint32_t (*)();
+                    const auto rawPush = reinterpret_cast<void*>(GetProcAddress(sdl, "SDL_PushEvent"));
+                    const auto rawTicks = reinterpret_cast<void*>(GetProcAddress(sdl, "SDL_GetTicks"));
+                    auto pushEvent = reinterpret_cast<PushEventFn>(rawPush);
+                    auto getTicks = reinterpret_cast<GetTicksFn>(rawTicks);
+                    if (pushEvent) {
+                        struct SdlKeyEvent {
+                            std::uint32_t type, timestamp, windowID;
+                            std::uint8_t state, repeat, pad2, pad3;
+                            std::int32_t scancode, sym;
+                            std::uint16_t mod, pad4;
+                            std::uint32_t unused;
+                            std::uint8_t tail[24];
+                        };
+                        const std::uint32_t ts = getTicks ? getTicks() : 0;
+                        if (verb == "keydown" || verb == "key") {
+                            SdlKeyEvent down{0x300, ts, 1, 1, 0, 0, 0, sc, sym, 0, 0, 0, {}};
+                            pushEvent(&down);
+                        }
+                        if (verb == "keyup" || verb == "key") {
+                            SdlKeyEvent up{0x301, ts + 40, 1, 0, 0, 0, 0, sc, sym, 0, 0, 0, {}};
+                            pushEvent(&up);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool captureBackbuffer(IDXGISwapChain* chain, ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                           const std::filesystem::path& outPath) {
+        ComPtr<ID3D11Texture2D> backBuffer;
+        if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        backBuffer->GetDesc(&desc);
+        if (desc.Width == 0 || desc.Height == 0) return false;
+
+        D3D11_TEXTURE2D_DESC stagingDesc = desc;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.BindFlags = 0;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stagingDesc.MiscFlags = 0;
+        stagingDesc.SampleDesc.Count = 1;
+        stagingDesc.SampleDesc.Quality = 0;
+
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(dev->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))) return false;
+        if (desc.SampleDesc.Count > 1) {
+            ctx->ResolveSubresource(staging.Get(), 0, backBuffer.Get(), 0, desc.Format);
+        } else {
+            ctx->CopyResource(staging.Get(), backBuffer.Get());
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+
+        const bool isBgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                            desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
+        const std::uint32_t w = desc.Width, h = desc.Height;
+        const std::uint32_t rowBytes = (w * 3u + 3u) & ~3u;
+        const std::uint32_t pixelBytes = rowBytes * h;
+
+        std::uint8_t hdr[54]{};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(hdr + off, &v, 4); };
+        auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(hdr + off, &v, 2); };
+        put32(2, 54u + pixelBytes);
+        put32(10, 54u);
+        put32(14, 40u);
+        put32(18, w);
+        put32(22, h);
+        put16(26, 1);
+        put16(28, 24);
+        put32(34, pixelBytes);
+
+        std::ofstream out(outPath, std::ios::binary);
+        bool ok = static_cast<bool>(out);
+        if (ok) {
+            out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            std::vector<std::uint8_t> row(rowBytes, 0);
+            const auto* srcBase = static_cast<const std::uint8_t*>(mapped.pData);
+            for (std::int64_t y = static_cast<std::int64_t>(h) - 1; y >= 0; --y) {
+                const auto* src = srcBase + static_cast<std::size_t>(y) * mapped.RowPitch;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    const std::uint8_t c0 = src[x * 4 + 0];
+                    const std::uint8_t c1 = src[x * 4 + 1];
+                    const std::uint8_t c2 = src[x * 4 + 2];
+                    row[x * 3 + 0] = isBgra ? c0 : c2; // B
+                    row[x * 3 + 1] = c1;               // G
+                    row[x * 3 + 2] = isBgra ? c2 : c0; // R
+                }
+                out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+            }
+            ok = static_cast<bool>(out);
+        }
+        ctx->Unmap(staging.Get(), 0);
+        if (ok) Logger::instance().write(LogLevel::info, "Captured screenshot to " + outPath.string());
+        return ok;
+    }
+
+    static bool hasTeammates(const net::SessionView& view) {
+        for (std::size_t id = 0; id < net::kMaxPlayers; ++id) {
+            if (id != view.localId && view.lobby.slots[id].occupied) return true;
+        }
+        return false;
+    }
+
+    void drawUiFrame(bool visible) {
+        const auto view = session_.view();
+        const auto local = manager_.local();
+        if (view.connected() && local.loaded && view.level.levelIndex == local.levelIndex &&
+            (hasTeammates(view) || local.missionComplete)) {
+            hud(view, local);
+        }
+        if (visible) menu(view, local);
+    }
+
+    static HWND findGameWindow(HWND exclude) {
+        struct Search { DWORD pid; HWND exclude; HWND best; LONG bestArea; };
+        Search s{GetCurrentProcessId(), exclude, nullptr, 0};
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto& st = *reinterpret_cast<Search*>(lp);
+            if (hwnd == st.exclude || !IsWindowVisible(hwnd)) return TRUE;
+            DWORD pid{};
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != st.pid) return TRUE;
+            RECT rc{};
+            if (!GetClientRect(hwnd, &rc)) return TRUE;
+            const LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
+            if (area > st.bestArea && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 200) {
+                st.best = hwnd;
+                st.bestArea = area;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&s));
+        return s.best;
+    }
+
+    static LRESULT CALLBACK companionWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+        if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, w, l)) return TRUE;
+        if (msg == WM_KEYDOWN && (w == VK_F9 || w == VK_INSERT) && (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
+            if (auto* self = active_.load(std::memory_order_acquire)) {
+                self->visible_.store(!self->visible_.load());
+            }
+            return 0;
+        }
+        if (msg == WM_CLOSE) return 0;
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+
+    // Automatic transparent D3D11 overlay when the game uses Vulkan (default on modern GPUs)
+    // and therefore never calls IDXGISwapChain::Present.
+    void runCompanionFallback() {
+        HWND gameHwnd{};
+        int waitedMs = 0;
+        while (rendering_.load(std::memory_order_acquire)) {
+            if (nativePresentSeen_.load(std::memory_order_acquire)) return;
+            gameHwnd = findGameWindow(nullptr);
+            if (gameHwnd && waitedMs >= 2500) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            waitedMs += 100;
+        }
+        if (!rendering_.load(std::memory_order_acquire) || nativePresentSeen_.load(std::memory_order_acquire) || !gameHwnd) {
+            return;
+        }
+
+        Logger::instance().write(LogLevel::info, "Vulkan renderer detected (no D3D11 Present); starting transparent companion overlay");
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = &companionWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"DarkForcesCoopOverlayWnd";
+        RegisterClassExW(&wc);
+
+        RECT rc{};
+        GetClientRect(gameHwnd, &rc);
+        POINT tl{rc.left, rc.top};
+        ClientToScreen(gameHwnd, &tl);
+        UINT width = std::max<UINT>(1, static_cast<UINT>(rc.right - rc.left));
+        UINT height = std::max<UINT>(1, static_cast<UINT>(rc.bottom - rc.top));
+
+        const DWORD exClickThrough = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        const DWORD exInteractive = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        HWND overlayHwnd = CreateWindowExW(exClickThrough, wc.lpszClassName, L"Dark Forces Co-op Overlay",
+            WS_POPUP | WS_VISIBLE, tl.x, tl.y, static_cast<int>(width), static_cast<int>(height),
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!overlayHwnd) {
+            Logger::instance().write(LogLevel::error, "Failed to create Vulkan companion overlay window");
+            return;
+        }
+        SetLayeredWindowAttributes(overlayHwnd, 0, 255, LWA_ALPHA);
+        const MARGINS margins{-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(overlayHwnd, &margins);
+
+        DXGI_SWAP_CHAIN_DESC desc{};
+        desc.BufferDesc.Width = width;
+        desc.BufferDesc.Height = height;
+        desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.OutputWindow = overlayHwnd;
+        desc.Windowed = TRUE;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<IDXGISwapChain> sc;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        auto createDevice = [&](D3D_DRIVER_TYPE type) {
+            return D3D11CreateDeviceAndSwapChain(nullptr, type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                &desc, sc.ReleaseAndGetAddressOf(), dev.ReleaseAndGetAddressOf(), nullptr, ctx.ReleaseAndGetAddressOf());
+        };
+        if (FAILED(createDevice(D3D_DRIVER_TYPE_HARDWARE)) && FAILED(createDevice(D3D_DRIVER_TYPE_WARP))) {
+            DestroyWindow(overlayHwnd);
+            Logger::instance().write(LogLevel::error, "Failed to create D3D11 device for Vulkan companion overlay");
+            return;
+        }
+        auto rebuildRtv = [&]() -> bool {
+            rtv.Reset();
+            ComPtr<ID3D11Texture2D> bb;
+            return SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(bb.GetAddressOf()))) &&
+                   SUCCEEDED(dev->CreateRenderTargetView(bb.Get(), nullptr, rtv.GetAddressOf()));
+        };
+        if (!rebuildRtv()) {
+            DestroyWindow(overlayHwnd);
+            return;
+        }
+
+        ImGuiContext* imCtx = ImGui::CreateContext();
+        ImGui::SetCurrentContext(imCtx);
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        theme();
+        ImGui_ImplWin32_Init(overlayHwnd);
+        ImGui_ImplDX11_Init(dev.Get(), ctx.Get());
+
+        bool lastInteractive = false;
+        bool lastKeyDown = false;
+        Logger::instance().write(LogLevel::info, "Vulkan companion overlay ready (press F9 or Insert to toggle menu)");
+
+        while (rendering_.load(std::memory_order_acquire) && !nativePresentSeen_.load(std::memory_order_acquire)) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (!IsWindow(gameHwnd)) {
+                gameHwnd = findGameWindow(overlayHwnd);
+                if (!gameHwnd) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+            }
+            const HWND fg = GetForegroundWindow();
+            const bool gameFocused = (fg == gameHwnd || fg == overlayHwnd);
+            const bool keyDown = gameFocused &&
+                ((GetAsyncKeyState(VK_F9) & 0x8000) != 0 || (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0);
+            if (keyDown && !lastKeyDown) {
+                visible_.store(!visible_.load());
+            }
+            lastKeyDown = keyDown;
+
+            const bool show = visible_.load();
+            if (show != lastInteractive) {
+                SetWindowLongPtrW(overlayHwnd, GWL_EXSTYLE, show ? exInteractive : exClickThrough);
+                SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (show ? 0 : SWP_NOACTIVATE));
+                if (show) {
+                    SetForegroundWindow(overlayHwnd);
+                } else if (IsWindow(gameHwnd)) {
+                    SetForegroundWindow(gameHwnd);
+                }
+                lastInteractive = show;
+            }
+
+            if (IsIconic(gameHwnd) || !IsWindowVisible(gameHwnd) || (!gameFocused && !show)) {
+                ShowWindow(overlayHwnd, SW_HIDE);
+                std::this_thread::sleep_for(std::chrono::milliseconds(32));
+                continue;
+            }
+            if (!IsWindowVisible(overlayHwnd)) ShowWindow(overlayHwnd, SW_SHOWNOACTIVATE);
+
+            RECT cur{};
+            GetClientRect(gameHwnd, &cur);
+            POINT origin{cur.left, cur.top};
+            ClientToScreen(gameHwnd, &origin);
+            const UINT curW = std::max<UINT>(1, static_cast<UINT>(cur.right - cur.left));
+            const UINT curH = std::max<UINT>(1, static_cast<UINT>(cur.bottom - cur.top));
+            if (curW != width || curH != height || origin.x != tl.x || origin.y != tl.y) {
+                tl = origin;
+                SetWindowPos(overlayHwnd, HWND_TOPMOST, tl.x, tl.y, static_cast<int>(curW), static_cast<int>(curH),
+                    SWP_NOACTIVATE);
+                if (curW != width || curH != height) {
+                    width = curW;
+                    height = curH;
+                    rtv.Reset();
+                    inCompanionPresent_ = true;
+                    sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+                    inCompanionPresent_ = false;
+                    rebuildRtv();
+                }
+            }
+
+            ImGui::SetCurrentContext(imCtx);
+            pollControlFile();
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+            drawUiFrame(show);
+            ImGui::Render();
+
+            const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            auto* rt = rtv.Get();
+            ctx->OMSetRenderTargets(1, &rt, nullptr);
+            ctx->ClearRenderTargetView(rt, clearColor);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+            inCompanionPresent_ = true;
+            sc->Present(1, 0);
+            inCompanionPresent_ = false;
+            if (!pendingCapturePath_.empty()) {
+                const auto targetPath = std::exchange(pendingCapturePath_, {});
+                captureBackbuffer(sc.Get(), dev.Get(), ctx.Get(), targetPath);
+            }
+        }
+
+        ImGui::SetCurrentContext(imCtx);
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext(imCtx);
+        rtv.Reset();
+        sc.Reset();
+        ctx.Reset();
+        dev.Reset();
+        DestroyWindow(overlayHwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+
     void draw(IDXGISwapChain* chain) {
         std::scoped_lock lock(renderMutex_);
         if (!rendering_.load() || resizeCount_ != 0) return;
@@ -317,6 +737,7 @@ private:
         }
 
         ImGui::SetCurrentContext(imgui_);
+        pollControlFile();
         const auto visible = visible_.load();
         for (const auto& event : messages_.drain()) {
             if (event.window == desc.OutputWindow) {
@@ -326,29 +747,32 @@ private:
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        const auto view = session_.view();
-        const auto local = manager_.local();
-        if (view.connected() && local.loaded && view.level.levelIndex == local.levelIndex &&
-            std::any_of(view.lobby.slots.begin(), view.lobby.slots.end(), [&](const net::Slot& slot) {
-                return slot.occupied && slot.incarnation != view.lobby.slots[view.localId].incarnation;
-            })) hud(view);
-        if (visible) menu(view, local);
+        drawUiFrame(visible);
         auto& io = ImGui::GetIO();
         captureMouse_ = visible && io.WantCaptureMouse;
         captureKeyboard_ = visible && io.WantCaptureKeyboard;
         ImGui::Render();
 
         const auto* drawData = ImGui::GetDrawData();
-        if (drawData->TotalVtxCount == 0) return;
-
-        ID3D11RenderTargetView* saved[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-        ComPtr<ID3D11DepthStencilView> depth;
-        context_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved, depth.GetAddressOf());
-        auto* target = target_.Get();
-        context_->OMSetRenderTargets(1, &target, nullptr);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        context_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved, depth.Get());
-        for (auto* viewTarget : saved) if (viewTarget) viewTarget->Release();
+        if (drawData->TotalVtxCount > 0) {
+            ID3D11RenderTargetView* saved[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+            ComPtr<ID3D11DepthStencilView> depth;
+            context_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved, depth.GetAddressOf());
+            auto* target = target_.Get();
+            context_->OMSetRenderTargets(1, &target, nullptr);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            context_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved, depth.Get());
+            for (auto* viewTarget : saved) if (viewTarget) viewTarget->Release();
+        }
+        if (f11Capture_.exchange(false, std::memory_order_acq_rel)) {
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "df_coop_shot_%03u.bmp", ++captureCounter_);
+            captureBackbuffer(chain, device_.Get(), context_.Get(), configPath_.parent_path() / fname);
+        }
+        if (!pendingCapturePath_.empty()) {
+            const auto targetPath = std::exchange(pendingCapturePath_, {});
+            captureBackbuffer(chain, device_.Get(), context_.Get(), targetPath);
+        }
     }
 
     void readProfile() {
@@ -451,16 +875,43 @@ private:
         ImGui::EndDisabled();
     }
 
-    void sessionTab(const net::SessionView& view) {
+    void sessionTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
         const bool host = view.mode == net::SessionMode::hosting;
         if (!view.connected()) {
             ImGui::TextDisabled("Join or host a lobby to see the roster and chat.");
             return;
         }
-        ImGui::TextColored(kAmber, "%s", view.level.levelName.c_str());
-        if (host) {
+        ImGui::TextColored(kAmber, "Mission %u: %s", unsigned(view.level.levelIndex) + 1, view.level.levelName.c_str());
+        if (local.loaded && local.missionComplete) {
             ImGui::SameLine();
-            if (ImGui::SmallButton("Sync level")) session_.changeLevel(view.level.levelIndex, view.level.difficulty);
+            ImGui::TextColored(kCyan, "[OBJECTIVES COMPLETE]");
+        }
+        if (host) {
+            if (selectedMap_ < 0 || selectedMap_ >= static_cast<int>(net::kLevelNames.size())) {
+                selectedMap_ = static_cast<int>(view.level.levelIndex);
+            }
+            ImGui::SetNextItemWidth(220.0f);
+            ImGui::Combo("##map-select", &selectedMap_, net::kLevelNames.data(), static_cast<int>(net::kLevelNames.size()));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Change Map")) {
+                session_.changeLevel(static_cast<std::uint8_t>(selectedMap_), view.level.difficulty);
+            }
+            ImGui::SameLine();
+            const bool hasNext = static_cast<std::size_t>(view.level.levelIndex) + 1 < net::kLevelNames.size();
+            ImGui::BeginDisabled(!hasNext);
+            if (local.loaded && local.missionComplete) {
+                ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.36f, 0.08f, 1.0f});
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.72f, 0.48f, 0.11f, 1.0f});
+            }
+            if (ImGui::SmallButton("Next Mission >>") && hasNext) {
+                const auto nextIdx = static_cast<std::uint8_t>(view.level.levelIndex + 1);
+                selectedMap_ = nextIdx;
+                session_.changeLevel(nextIdx, view.level.difficulty);
+            }
+            if (local.loaded && local.missionComplete) ImGui::PopStyleColor(2);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Sync Level")) session_.changeLevel(view.level.levelIndex, view.level.difficulty);
         } else {
             ImGui::SameLine();
             if (ImGui::SmallButton("Leave")) session_.disconnect();
@@ -564,10 +1015,14 @@ private:
         if (ImGui::Begin("Dark Forces Co-op", &show)) {
             if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.status.c_str());
             if (ImGui::BeginTabBar("coop")) {
-                if (ImGui::BeginTabItem("Host")) { hostTab(view, local); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Join LAN")) { joinTab(view); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Session & Chat")) { sessionTab(view); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Debug")) { debugTab(view, local); ImGui::EndTabItem(); }
+                auto tabFlag = [&](int idx) -> ImGuiTabItemFlags {
+                    return requestedTab_ == idx ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                };
+                if (ImGui::BeginTabItem("Host", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Join LAN", nullptr, tabFlag(1))) { joinTab(view); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Session & Chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Debug", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
+                requestedTab_ = -1;
                 ImGui::EndTabBar();
             }
         }
@@ -575,7 +1030,7 @@ private:
         if (!show) visible_ = false;
     }
 
-    void hud(const net::SessionView& view) {
+    void hud(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
         const auto* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x - 16, viewport->WorkPos.y + 16},
                                 ImGuiCond_Always, {1, 0});
@@ -584,6 +1039,10 @@ private:
             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
             ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("##coop-hud", nullptr, flags)) {
+            if (local.missionComplete) {
+                ImGui::TextColored(kAmber, "MISSION COMPLETE - F9: Next Mission");
+                ImGui::Separator();
+            }
             for (std::size_t id = 0; id < net::kMaxPlayers; ++id) {
                 const auto& slot = view.lobby.slots[id];
                 if (!slot.occupied || id == view.localId) continue;
@@ -625,7 +1084,11 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11RenderTargetView> target_;
     ImGuiContext* imgui_{};
-    std::atomic_bool rendering_{}, visible_{}, captureMouse_{}, captureKeyboard_{};
+    std::atomic_bool rendering_{}, visible_{}, captureMouse_{}, captureKeyboard_{}, nativePresentSeen_{}, f11Capture_{};
+    std::thread companionThread_;
+    std::filesystem::path controlPath_, pendingCapturePath_;
+    unsigned captureCounter_{};
+    int requestedTab_{-1}, selectedMap_{-1};
     bool installed_{}, platformReady_{}, rendererReady_{};
     VtableTargets targets_;
     unsigned resizeCount_{};

@@ -54,6 +54,7 @@ constexpr std::uint32_t kInputFire = (1u << sdk::InputBit::kFirePrimary) | (1u <
 constexpr std::uint32_t kInputRespawn = 0x840; // the bits PlayerTask checks while dead
 constexpr std::int32_t kProjectileTypes = 19, kEffectTypes = 18;
 constexpr std::uint32_t kExplosionPosRva = 0x55E6B8; // no AoB: exact build only
+constexpr std::uint32_t kSkipBriefingRva = 0x54C8D3; // DAT_14054c8d3: skips briefing when non-zero
 // Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
 constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
 
@@ -103,7 +104,7 @@ struct Functions {
 };
 
 struct Globals {
-    std::uint8_t *paused{}, *playerDead{}, *endMission{}, *goals{};
+    std::uint8_t *paused{}, *playerDead{}, *endMission{}, *missionCompleted{}, *goals{};
     std::int32_t *gameMode{}, *levelIndex{}, *levelCount{}, *agentIndex{}, *sectorCount{};
     std::uint32_t *curTick{}, *inputBits{}, *invulnUntilTick{};
     std::int32_t *msg{}, *msgArg1{}, *msgArg2{};
@@ -122,6 +123,7 @@ struct Globals {
     std::int32_t *hudPriority{}, *hudDirty{};
     sdk::Allocator** elevators{};
     sdk::Vec3Fx* explosionPos{}; // may stay null on an unknown build
+    std::uint8_t* skipBriefing{}; // may stay null on an unknown build
 };
 
 struct Enemy {
@@ -299,6 +301,7 @@ public:
         DF_DATA(paused, g_paused);
         DF_DATA(playerDead, g_playerDead);
         DF_DATA(endMission, g_endMission);
+        DF_DATA(missionCompleted, g_missionCompleted);
         DF_DATA(goals, g_goals);
         DF_DATA(gameMode, g_gameMode);
         DF_DATA(levelIndex, g_levelIndex);
@@ -338,7 +341,10 @@ public:
         DF_DATA(hudDirty, g_hudTextDirty);
         DF_DATA(elevators, g_elevators);
 #undef DF_DATA
-        if (exactBuild_) g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
+        if (exactBuild_) {
+            g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
+            g_.skipBriefing = reinterpret_cast<std::uint8_t*>(base_ + kSkipBriefingRva);
+        }
         status_.push_back({"Engine globals", failedGlobals == 0,
             std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
 
@@ -410,6 +416,7 @@ public:
         if (const auto* agent = currentAgent()) s.difficulty = static_cast<std::uint8_t>(std::clamp<int>(agent->difficulty, 0, 2));
         if (!levelReady() || !player()->sector) return s;
         s.loaded = true;
+        s.missionComplete = g_.missionCompleted && *g_.missionCompleted != 0;
         const SecObject* obj = player();
         auto& p = s.player;
         p.pos = toNet(obj->pos);
@@ -448,7 +455,18 @@ public:
         std::snprintf(text, sizeof text, "Level warp: %d -> %d, difficulty %u", *g_.levelIndex, number, unsigned(difficulty));
         Logger::instance().write(LogLevel::info, text);
         lastDeferredWarp_ = 0;
-        f_.levelSelect(number);
+        if (g_.skipBriefing && !warpSkipActive_) {
+            savedSkipBriefing_ = *g_.skipBriefing;
+            *g_.skipBriefing = 1;
+            warpSkipActive_ = true;
+        }
+        const bool naturalAdvance = g_.missionCompleted && *g_.missionCompleted != 0 && number == *g_.levelIndex + 1;
+        if (!naturalAdvance) {
+            // Game thread loop (0xA2900) increments levelIndex by +1 when missionCompleted != 0,
+            // so clear missionCompleted when selecting an explicit target mission.
+            if (g_.missionCompleted) *g_.missionCompleted = 0;
+            f_.levelSelect(number);
+        }
         *g_.endMission = 1;
         return true;
     }
@@ -1119,6 +1137,7 @@ private:
         events_.clear();
         pendingWeapon_ = -1;
         startSector_ = -1;
+        missionCompleteNotified_ = false;
     }
 
     // Game thread, right after a level finished loading.
@@ -1224,6 +1243,10 @@ private:
             for (const auto& [obj, shot] : pending_) publishShot(shot);
             pending_.clear();
             if (pendingWeapon_ >= 0) f_.playerRequestWeapon(std::exchange(pendingWeapon_, -1));
+            if (g_.missionCompleted && *g_.missionCompleted && !missionCompleteNotified_) {
+                missionCompleteNotified_ = true;
+                if (inSession()) showHudMessage("MISSION COMPLETE! Host: press F9 -> Next Mission");
+            }
             if (events_.size() > 1024) events_.clear(); // nobody is draining
         }
         if (onTick_) onTick_(context_);
@@ -1252,11 +1275,21 @@ private:
     static std::uint64_t hookLevelLoad(const char* name, void* unused) {
         auto& b = *g_bridge;
         b.loading_ = true;
-        b.clearLevel();
+        {
+            while (b.tickBusy_.exchange(true)) SwitchToThread();
+            b.clearLevel();
+            b.tickBusy_ = false;
+        }
         const auto result = b.f_.levelLoad(name, unused);
         if (!b.installed_.empty() && (result & 0xFF)) {
+            while (b.tickBusy_.exchange(true)) SwitchToThread();
+            if (b.warpSkipActive_ && b.g_.skipBriefing) {
+                *b.g_.skipBriefing = b.savedSkipBriefing_;
+                b.warpSkipActive_ = false;
+            }
             ++b.levelInstance_;
             b.buildLevel(true);
+            b.tickBusy_ = false;
         }
         b.loading_ = false;
         return result;
@@ -1265,7 +1298,11 @@ private:
     static void hookMissionCleanup() {
         auto& b = *g_bridge;
         b.loading_ = true;
-        b.clearLevel(); // before the level allocator is released
+        {
+            while (b.tickBusy_.exchange(true)) SwitchToThread();
+            b.clearLevel(); // before the level allocator is released
+            b.tickBusy_ = false;
+        }
         b.f_.missionCleanup();
         b.loading_ = false;
     }
@@ -1500,7 +1537,8 @@ private:
     int lastDeferredWarp_{};
 
     // per level
-    bool tablesBuilt_{}, generatorsParked_{};
+    bool tablesBuilt_{}, generatorsParked_{}, missionCompleteNotified_{}, warpSkipActive_{};
+    std::uint8_t savedSkipBriefing_{};
     std::array<sdk::Wax*, net::kSprites.size()> waxes_{};
     std::vector<Enemy> enemies_;
     std::unordered_map<const SecObject*, std::uint32_t> enemyByObject_;

@@ -92,10 +92,15 @@ Motion motion(Pattern pattern, double t, unsigned index, const std::optional<Pla
                 0.9 * radius * std::cos(phase), 1.35 * std::cos(phase * 0.5 + index)};
     }
     if (pattern == Pattern::follow && leader) {
+        // Jedi Engine forward is (sin(yaw), cos(yaw)), right is (cos(yaw), -sin(yaw)).
         const double yaw = double(leader->yaw) * 2 * std::numbers::pi / 16384;
-        return {leader->pos.x / 65536.0 - radius * std::cos(yaw),
-                leader->pos.z / 65536.0 - radius * std::sin(yaw),
-                leader->vel.x / 65536.0, leader->vel.z / 65536.0};
+        const double fwdX = std::sin(yaw), fwdZ = std::cos(yaw);
+        const double rightX = std::cos(yaw), rightZ = -std::sin(yaw);
+        const double forwardDist = 9.0 + (index / 4) * 5.0 + 0.6 * std::sin(t * 1.4 + index);
+        const double lateral = (double(int(index % 4) - 1.5)) * 4.2 + 0.5 * std::cos(t * 1.1 + index);
+        return {leader->pos.x / 65536.0 + fwdX * forwardDist + rightX * lateral,
+                leader->pos.z / 65536.0 + fwdZ * forwardDist + rightZ * lateral,
+                0.5 * std::cos(t + index), 0.5 * std::sin(t + index)};
     }
     return {radius * std::cos(phase), radius * std::sin(phase),
             -0.9 * radius * std::sin(phase), 0.9 * radius * std::cos(phase)};
@@ -157,15 +162,16 @@ struct Bot {
         if (now < nextMove) return;
         nextMove = nextMove ? now + 36 - (now - nextMove) % 36 : now + 36;
         const auto point = motion(pattern, double(now - started) / 1000, index, leader);
-        const auto radians = std::atan2(point.dz, point.dx);
+        const double radians = std::atan2(point.dx, point.dz);
         const auto yaw = static_cast<Angle>(static_cast<int>(std::lround(radians * 16384 /
             (2 * std::numbers::pi))) & 16383);
+        const Fixed posY = (leader && pattern == Pattern::follow) ? leader->pos.y : 0;
         PlayerState snapshot;
         snapshot.playerId = view.localId;
         snapshot.seq = ++seq;
         snapshot.timestampMs = static_cast<std::uint32_t>(now);
         snapshot.flags = Alive | InLevel;
-        snapshot.pos = {fixed(point.x), 0, fixed(point.z)};
+        snapshot.pos = {fixed(point.x), posY, fixed(point.z)};
         snapshot.vel = {fixed(point.dx), 0, fixed(point.dz)};
         snapshot.yaw = yaw;
         snapshot.sectorId = leader && pattern == Pattern::follow ? leader->sectorId : 0;
@@ -174,8 +180,9 @@ struct Bot {
             nextShot = now + 1000 + index * 75;
             snapshot.flags |= Firing;
             snapshot.animState = 2;
-            session.send(ProjectileSpawnEvent{view.localId, 1, snapshot.pos,
-                {fixed(std::cos(radians)), 0, fixed(std::sin(radians))}, fixed(25), 6});
+            const auto shotPos = Vec3{snapshot.pos.x, snapshot.pos.y - fixed(3.5), snapshot.pos.z};
+            session.send(ProjectileSpawnEvent{view.localId, 1, shotPos,
+                {fixed(std::sin(radians)), 0, fixed(std::cos(radians))}, fixed(25), 6});
         } else {
             snapshot.animState = 1;
         }
