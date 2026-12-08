@@ -1,29 +1,42 @@
 # Star Wars: Dark Forces Remaster — LAN Co-op Mod (hasta 8 jugadores)
 
-Mod cooperativo LAN nativo en C++20 para **STAR WARS: Dark Forces Remaster** (Nightdive KEX Engine 4 + Jedi Engine, Steam Windows x64). Permite jugar las **14 misiones de campaña** en cooperativo local de **2 a 8 jugadores**, viendo a todos tus compañeros en tiempo real renderizados como objetos `SecObject` reales del motor Jedi Engine (con oclusión por paredes/puertas, iluminación del sector y soporte Clásico/Remaster HD `F2`).
+Mod cooperativo LAN nativo en C++20 totalmente integrado en **STAR WARS: Dark Forces Remaster** (Nightdive KEX Engine 4 + Jedi Engine, Steam Windows x64). Permite jugar las **14 misiones de campaña** en cooperativo local de **2 a 8 jugadores**, con **botón nativo `Multijugador` en el menú principal**, sala de **Lobby con previsualización HD animada del personaje y selector de color**, **explorador LAN (`EN SALA` / `EN PARTIDA` + IP manual)**, **arranque directo de misión desde el Lobby**, **chat discreto en esquina con tecla `T`/`Y`** y **compañeros visibles en 3D** como `SecObject` reales del motor Jedi Engine.
 
-![Misión 1 Secret Base con 7 compañeros renderizados en 3D y HUD cooperativo](docs/screenshots/03_ingame_secbase_8p.png)
+---
 
-![Misión 2 Talay tras cambio de mapa en la misma sesión con 8 jugadores](docs/screenshots/05_ingame_talay_8p.png)
+## Capturas reales dentro del juego
 
-![Sala Co-op F9 en Misión 3 Anoat City con selector de mapa, roster 8/8 y chat](docs/screenshots/06_ingame_sewers_8p.png)
+### Menú Principal nativo con botón `Multijugador` inyectado en memoria (sin modificar archivos de Steam)
+![Menú principal nativo con botón Multijugador](docs/screenshots/10_main_menu_multijugador.png)
+
+### Submenú `Multijugador` y Explorador de Servidores LAN (`EN SALA` / `EN PARTIDA` + IP manual)
+![Submenú Multijugador](docs/screenshots/11_multiplayer_hub.png)
+![Explorador de servidores LAN y conexión directa por IP](docs/screenshots/12_server_browser_lan.png)
+
+### Sala Lobby (8 jugadores, previsualización HD del personaje, color, misiones, ajustes y chat)
+![Sala Lobby con 8 jugadores, preview HD del personaje y chat](docs/screenshots/13_lobby_8p_preview.png)
+![Ajustes de sala dentro del Lobby](docs/screenshots/14_lobby_room_settings.png)
+
+### En partida: compañeros 3D reales, HUD cooperativo, cambio de mapa en la misma sesión y chat en esquina (`T`/`Y`)
+![Misión 1 con 7 compañeros 3D, HUD cooperativo y chat en esquina](docs/screenshots/15_ingame_corner_chat_8p.png)
+![Misión 2 Talay tras cambio de mapa en caliente dentro de la misma sesión](docs/screenshots/05_ingame_talay_8p.png)
 
 ---
 
 ## Características principales
 
-- **Hasta 8 jugadores por sala/partida** (`Host + 7 Clientes`) sobre LAN UDP con descubrimiento automático (broadcast puerto `27016`) o conexión directa por IPv4 (`27015` por defecto).
-- **Compañeros visibles reales en el motor Jedi Engine:** Cada compañero se instancia como un `SecObject` real con sprite animado `.WAX`/`.wxx` de 8 ángulos (`COMMANDO.WAX`, `CRIX.WAX`, `BOBAFETT.WAX`, `STORMFIN.WAX`, `OFFCFIN.WAX`, `REEYEES.WAX`, `BOSSK.WAX`, `GAMGUARD.WAX`), interpolación suave y oclusión/iluminación nativa.
-- **Control de Misiones y cambio de mapa en la misma sesión:** Selector de las **14 misiones de campaña**, botón **`Change Map`** y botón **`Next Mission >>`** (resaltado automáticamente al completar los objetivos de misión `g_missionCompleted`), con salto automático de briefing (`g_skipBriefing`) sin desconectar a nadie.
-- **Mundo compartido:** Puertas, ascensores, interruptores/triggers INF, llaves compartidas (`Shared keys`) y objetivos de misión sincronizados entre todos los jugadores.
-- **Combate cooperativo:** Sincronización de enemigos desde el Host, IA multi-objetivo (los enemigos atacan al jugador vivo más cercano), replicación de proyectiles y explosiones, y daño autoritativo cliente -> host.
-- **Reglas Co-op configurables (estilo Doom):**
-  - `Doom respawn` (reapareces junto a un compañero vivo o en el inicio sin fallar la misión)
-  - `Weapon stay` (las armas del nivel permanecen para cada compañero)
-  - `Shared keys` (llaves y tarjetas compartidas automáticamente)
-  - `Friendly fire` (opcional)
-- **Soporte automático Vulkan + DirectX 11:** Funciona sin cambiar ninguna configuración del juego — usa overlay nativo en el swapchain en **D3D11** y un overlay transparente per-pixel-alpha automático en **Vulkan** (backend por defecto en GPUs modernas).
-- **Sin modificar el ejecutable original:** Se carga limpiamente mediante proxy `dxgi.dll` + `df_coop.dll` usando patrones AoB (156 firmas verificadas).
+- **Integración nativa en el Menú Principal:** Inyecta el botón **`Multijugador`** justo debajo de *Seleccionar misión* usando la propia fábrica de ítems de KEX (compatible con ratón, teclado y mando, **sin tocar ningún archivo del juego en disco**).
+- **Flujo completo de Multijugador (2–8 jugadores en LAN):**
+  - **Hospedar partida:** Abre la Sala Lobby en estado `EN SALA`, permite elegir cualquiera de las **14 misiones**, dificultad (*Fácil/Medio/Difícil*) y **Ajustes de Sala** (máx. jugadores `2–8`, Fuego amigo, Respawn estilo Doom, Retraso respawn, Conservar armas, Llaves compartidas, Puerto).
+  - **Unirse a partida:** Explorador LAN con descubrimiento automático (UDP `27016`), estado en vivo (**`EN SALA`** / **`EN PARTIDA`**), ping, conexión directa por **IPv4 manual** (`27015` por defecto) y **unión en caliente (drop-in)** si la partida ya ha empezado.
+  - **Sala Lobby con Previsualización HD en vivo:** Reaprovecha las fuentes nativas de `DarkEX.kpf`, los iconos nativos de dificultad y los **sprites HD `.wxx` reales de `enhanced.gob`** (con fallback `.WAX`) para previsualizar, rotar 360°, animar (*Quieto / Caminar / Disparar*) y tintar en tiempo real los 8 personajes (`Comando`, `Crix Madine`, `Boba Fett`, `Soldado de asalto`, `Oficial imperial`, `Ree-Yees`, `Bossk`, `Guardia gamorreano`).
+  - **Arranque sincronizado desde el Lobby:** Cuando los invitados pulsan **`¡ESTOY LISTO!`** y el Host pulsa **`EMPEZAR PARTIDA`**, todos entran directamente en la misión seleccionada desde el menú principal (sin pasar manualmente por single-player).
+- **Chat en Sala y Chat In-Game discreto (`T` / `Y`):**
+  - En partida, aparece en la esquina inferior izquierda (justo encima del indicador de salud/escudos) y se atenúa automáticamente tras unos segundos.
+  - Pulsa **`T`** o **`Y`** para escribir (el teclado queda aislado del juego mientras escribes), **`Enter`** para enviar y **`Esc`** para cancelar.
+- **Menú rápido in-game (`F9` / `Insert`):** Cambio de mapa en caliente (`Change Map` / `Next Mission >>`), regreso al Lobby, expulsión de jugadores y pestaña de diagnóstico/hooks, con aislamiento total de ratón/teclado (`SDL2`) y cursor visible.
+- **Mundo y combate cooperativo sincronizado:** Puertas/ascensores/triggers INF, llaves y objetivos compartidos, enemigos e IA multi-objetivo, proyectiles, explosiones, *Weapon Stay* y *Doom Respawn*.
+- **Soporte automático Vulkan + DirectX 11:** Overlay nativo en D3D11 y overlay transparente automático en Vulkan.
 
 ---
 
@@ -33,23 +46,16 @@ Mod cooperativo LAN nativo en C++20 para **STAR WARS: Dark Forces Remaster** (Ni
    ```text
    ...\SteamLibrary\steamapps\common\STAR WARS Dark Forces Remaster\
    ```
-2. Inicia **STAR WARS: Dark Forces Remaster** normalmente desde Steam.
-3. Pulsa **`F9`** (o **`Insert`**) en cualquier momento para abrir el menú **Dark Forces Co-op**.
-4. **Host:** Ve a la pestaña **Host**, elige tu nombre, sprite, número máximo de jugadores (`2–8`) y reglas, y pulsa **`Host LAN`**. Entra en la misión que quieras jugar.
-5. **Compañeros en LAN:** Pulsa **`F9`** -> **Join LAN** -> elige la partida detectada automáticamente (o escribe la IP del Host) y pulsa **`Join`**.
-6. **Al terminar una misión o cambiar de mapa:** El Host abre **`F9` -> `Session & Chat`** y pulsa **`Next Mission >>`** o elige cualquier misión en el desplegable + **`Change Map`**. Todos los jugadores pasan al siguiente mapa en la misma sesión.
-7. Pulsa **`F11`** para guardar capturas de pantalla directamente desde el juego (en modo D3D11).
-
-> **Desinstalar:** Borra `dxgi.dll`, `df_coop.dll`, `df_coop.ini` y `df_coop.log` de la carpeta del juego. Ningún archivo original de Steam es modificado.
+2. Abre **STAR WARS: Dark Forces Remaster** desde Steam.
+3. En el menú principal selecciona **`Multijugador`** (o pulsa **`F9`** en cualquier momento).
+4. **Desinstalar:** borra `dxgi.dll`, `df_coop.dll`, `df_coop.ini` y `df_coop.log`. Ningún archivo de Steam se modifica.
 
 ---
 
-## Probar en solitario con bots simulados (`coop_bot.exe`)
-
-Puedes probar una partida completa de **8/8 jugadores en un solo PC** con el bot incluido:
+## Probar en solitario con bots (`coop_bot.exe`)
 
 ```powershell
-# Conecta 7 compañeros simulados que se forman delante de ti, se mueven, disparan y chatean:
+# Conecta 7 compañeros simulados que se marcan LISTO en el Lobby y te acompañan en partida:
 .\build\coop_bot.exe --mode client --host 127.0.0.1 --port 27015 --count 7 --pattern follow --name Rebel
 ```
 
@@ -65,23 +71,16 @@ cmake --build build --parallel 6
 ctest --test-dir build --output-on-failure
 ```
 
-Suite de tests automatizados (**69 tests / 7,267 checks / 0 fallos**):
-- `test_protocol`: serialización binaria de los 22 mensajes + fuzzing (1,480 casos) + truncamiento de todos los prefijos.
-- `test_session_8p`: lobby real UDP de 8 jugadores, rechazo del 9.º jugador, kick/rejoin, descubrimiento LAN, pérdida/reordenamiento de paquetes y timeouts.
-- `test_interpolation`: interpolación de posición, ángulos Jedi 14-bit (`0..16384`) y clamping de extrapolación.
-- `test_coop_manager`: sincronización de 7 `SecObject` remotos, cambio de nivel, INF/ascensores, llaves/objetivos, enemigos e IA multi-objetivo, proyectiles, respawn estilo Doom y friendly fire.
-- `test_sdk_and_scanner`: validación de layouts `df_types.h`, `PatternScanner` y escaneo AoB en vivo contra `khonsu_Shipping_Steam_x64.exe`.
-
 ---
 
 ## Arquitectura del repositorio
 
-- `docs/engine-map.md` — Mapa de ingeniería inversa del binario (Ghidra 12.1.4 + REA).
-- `re/` — Scripts reproducibles de Ghidra (`DumpDecomp.java`, `DumpAsm.java`) y verificador de los 156 patrones (`verify_patterns.py`).
-- `src/sdk/` — Estructuras y offsets verificados del Jedi Engine (`df_types.h`, `df_offsets.h`).
-- `src/proxy/` — Proxy `dxgi.dll` con reenvío completo de los 20 exports de sistema.
-- `src/net/` — Protocolo binario, transporte UDP fiable/no-fiable, descubrimiento LAN y sesión de 8 jugadores.
-- `src/game/` — `EngineBridge` (16 hooks MinHook + 41 globales), `CoopManager` e interpolación.
-- `src/ui/` — Overlay Dear ImGui (D3D11 nativo + fallback transparente para Vulkan) y HUD cooperativo.
+- `docs/engine-map.md` y `docs/menu-and-assets-map.md` — Mapas de ingeniería inversa (Ghidra 12.1.4 + REA).
+- `re/` — Scripts reproducibles de Ghidra y verificador de patrones AoB.
+- `src/sdk/` — Estructuras, offsets del Jedi Engine (`df_types.h`, `df_offsets.h`), menú nativo (`df_menu_offsets.h`) y decodificador HD `.wxx` (`wxx_decoder.h`).
+- `src/proxy/` — Proxy `dxgi.dll` con los 20 exports de sistema.
+- `src/net/` — Protocolo binario v2, transporte UDP fiable/no-fiable, descubrimiento LAN y sesión de 8 jugadores (Lobby + In-Match + Drop-In).
+- `src/game/` — `EngineBridge` (16 hooks Jedi + menú nativo + arranque desde menú), `CoopManager` e interpolación.
+- `src/ui/` — Cargador de assets nativos de `DarkEX.kpf`/`.gob` (`game_assets.cpp`), pantallas de Multijugador/Explorador/Lobby, chat en esquina (`T`/`Y`) y menú `F9` (`overlay.cpp`).
 - `src/bot/` — Cliente/host de pruebas `coop_bot.exe`.
-- `tests/` — Suite CTest completa.
+- `tests/` — Suite CTest automatizada.

@@ -15,6 +15,11 @@ std::uint64_t nextTick(std::uint64_t now, std::uint64_t scheduled, std::uint64_t
     return scheduled ? now + interval - (now - scheduled) % interval : now + interval;
 }
 
+template<class Bridge>
+void returnToMainMenu(Bridge& engine) {
+    if constexpr (requires { engine.returnToMainMenu(); }) engine.returnToMainMenu();
+}
+
 bool alive(const net::PlayerState& state) { return (state.flags & net::Alive) != 0; }
 
 bool worldEvent(const net::Message& message) {
@@ -106,8 +111,26 @@ void CoopManager::tick(std::uint64_t nowMs) {
     if (!next.connected() || next.epoch != view_.epoch) {
         if (connected_) shutdown();
     }
+    const bool wasInMatch = view_.lobby.inMatch && view_.epoch == next.epoch;
     view_ = std::move(next);
-    if (!view_.connected() || view_.level.sessionGeneration == 0) {
+    if (!view_.connected() || !view_.lobby.inMatch || view_.level.sessionGeneration == 0) {
+        if (wasInMatch && view_.connected() && connected_) returnToMainMenu(engine_);
+        if (connected_ || generation_ != 0) shutdown();
+        (void)engine_.drainLocalEvents();
+        wasLoaded_ = local_.loaded;
+        lastLevelInstance_ = local_.levelInstance;
+        return;
+    }
+    if (generation_ != view_.level.sessionGeneration) {
+        const bool naturalTransition = campaignTransition_;
+        levelChanged(view_.level);
+        reload_ |= !naturalTransition && view_.level.sessionGeneration != 1;
+    }
+    if (!view_.matchJoined) {
+        for (const auto& event : events) {
+            if (event.epoch == view_.epoch && event.generation == generation_ &&
+                worldEvent(event.message) && deferred_.size() < kMaxDeferred) deferred_.push_back(event);
+        }
         (void)engine_.drainLocalEvents();
         wasLoaded_ = local_.loaded;
         lastLevelInstance_ = local_.levelInstance;
@@ -122,7 +145,6 @@ void CoopManager::tick(std::uint64_t nowMs) {
         engine_.setCoopRules(appliedRules_);
     }
 
-    if (generation_ != view_.level.sessionGeneration) levelChanged(view_.level);
     if (!updateLevel(view_.mode == net::SessionMode::hosting, worldReplaced)) {
         (void)engine_.drainLocalEvents();
         wasLoaded_ = local_.loaded;
@@ -160,6 +182,10 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     if (ready_ && (!sameLevel || worldReplaced || local_.loading)) {
         clearWorld(local_.loaded && wasLoaded_ && !worldReplaced && !local_.loading);
         submit(net::ReadyState{false});
+        if (!hosting && !local_.loaded && !local_.loading && local_.inMainMenu) {
+            session_.disconnect("Returned to main menu");
+            return false;
+        }
         campaignTransition_ = hosting;
     }
     if (campaignTransition_) {
@@ -177,9 +203,8 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
         sawUnload_ |= !local_.loaded || local_.loading;
         if (sameLevel && !local_.loading && (sawUnload_ || local_.levelInstance != requestedFromInstance_)) {
             reload_ = waitingForLoad_ = false;
-        } else if (now_ >= nextLoad_ && local_.loaded && !local_.loading) {
-            // Retry only from inside a mission: a warp passes through the briefing,
-            // and re-requesting after the player leaves it would reload forever.
+        } else if (now_ >= nextLoad_ && (local_.loaded || local_.inMainMenu) && !local_.loading) {
+            // Retry from inside a mission or back at the main menu (never during a briefing).
             waitingForLoad_ = false;
         }
     }

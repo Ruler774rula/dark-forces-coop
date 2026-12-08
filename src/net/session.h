@@ -17,6 +17,7 @@ struct DiscoveredGame {
 struct SessionChatLine {
     std::string name, text;
     Color color;
+    std::uint64_t receivedAt{};
 };
 struct SessionView {
     SessionMode mode{SessionMode::idle};
@@ -28,6 +29,8 @@ struct SessionView {
     std::deque<SessionChatLine> chat;
     std::string status;
     std::uint64_t epoch{};
+    std::uint16_t gamePort{};
+    bool matchJoined{};
     [[nodiscard]] bool connected() const {
         return mode == SessionMode::hosting || mode == SessionMode::client;
     }
@@ -52,7 +55,7 @@ public:
     CoopSession& operator=(const CoopSession&) = delete;
 
     bool host(std::uint16_t port, Identity identity, Rules rules = {},
-              std::uint8_t level = 0, std::uint8_t difficulty = 1);
+              std::uint8_t level = 0, std::uint8_t difficulty = 1, bool inMatch = false);
     bool join(Endpoint host, Identity identity);
     bool discover();
     bool startWorker();
@@ -63,6 +66,12 @@ public:
     bool send(Message message);
     bool send(Message message, std::uint64_t epoch, std::uint32_t generation);
     bool kick(std::uint8_t id, std::string reason = "Removed by host");
+    bool setLobbyReady(bool ready);
+    bool updateProfile(Identity identity);
+    bool updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty);
+    bool startMatch(bool force = false);
+    bool returnToLobby();
+    bool joinMatch();
     bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1);
     bool disconnect(std::string reason = "Left session");
     [[nodiscard]] SessionView view() const;
@@ -94,6 +103,7 @@ private:
     void admit(Endpoint endpoint, const JoinRequest& request);
     void remove(std::uint8_t id, std::string reason, bool sendKick);
     void applyLevel(LevelChange level);
+    void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty);
     void applyPlayer(const PlayerState& state);
     void dispatch(Message message, std::uint8_t sender, bool hostSide);
     void discoveryTick();
@@ -113,12 +123,13 @@ private:
     std::array<std::optional<Member>, kMaxPlayers> members_{};
     std::array<std::optional<std::uint32_t>, kMaxPlayers> playerSeqs_{};
     std::optional<std::uint32_t> enemySeq_;
+    std::optional<LevelChange> pendingLevel_;
     std::vector<ItemKeyGoalEvent> persistentItems_;
     Endpoint server_{};
     Identity identity_;
     std::uint16_t gamePort_{};
     std::uint32_t joinNonce_{}, nextNonce_{}, discoveryNonce_{}, nextIncarnation_{};
     std::uint64_t now_{}, startedAt_{}, lastDiscovery_{}, nextLobby_{}, closingAt_{};
-    bool firstTick_{true}, joinSent_{};
+    bool firstTick_{true}, joinSent_{}, receivedLobby_{};
 };
 } // namespace df::net

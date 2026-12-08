@@ -40,10 +40,13 @@ CoopSession::CoopSession(std::unique_ptr<IDatagramSocket> game, std::unique_ptr<
 CoopSession::~CoopSession() { stop(); }
 
 bool CoopSession::host(std::uint16_t port, Identity identity, Rules rules, std::uint8_t level,
-                       std::uint8_t difficulty) {
+                       std::uint8_t difficulty, bool inMatch) {
     stop();
     LobbyState lobby;
     lobby.rules = rules;
+    lobby.inMatch = inMatch;
+    lobby.levelIndex = level;
+    lobby.difficulty = difficulty;
     if (!port || !identityValid(identity) || level >= kLevelNames.size() || difficulty > 2 ||
         encode({0, lobby}).empty()) {
         logStatus("Invalid host settings");
@@ -60,7 +63,10 @@ bool CoopSession::host(std::uint16_t port, Identity identity, Rules rules, std::
     state_.mode = SessionMode::hosting;
     state_.localId = kHostId;
     state_.lobby = lobby;
+    state_.gamePort = port;
+    state_.matchJoined = inMatch;
     state_.lobby.slots[kHostId] = {true, false, true, std::move(identity), ++nextIncarnation_};
+    state_.lobby.slots[kHostId].lobbyReady = true;
     applyLevel({level, difficulty, 1, kLevelNames[level]});
     logStatus(discoveryOpen_ ? "Hosting LAN session" : "Hosting via direct IP (discovery bind failed)");
     publish();
@@ -76,6 +82,7 @@ bool CoopSession::join(Endpoint host, Identity identity) {
     }
     discoveryOpen_ = discovery_->bind(0, true);
     server_ = host;
+    state_.gamePort = host.port;
     identity_ = std::move(identity);
     joinNonce_ = ++nextNonce_;
     state_.mode = SessionMode::joining;
@@ -124,9 +131,10 @@ void CoopSession::reset() {
     members_ = {};
     playerSeqs_ = {};
     enemySeq_.reset();
+    pendingLevel_.reset();
     persistentItems_.clear();
     firstTick_ = true;
-    joinSent_ = false;
+    joinSent_ = receivedLobby_ = false;
     now_ = startedAt_ = nextLobby_ = lastDiscovery_ = closingAt_ = 0;
     (void)commands_.drain();
     (void)events_.drain();
@@ -188,8 +196,33 @@ bool CoopSession::kick(std::uint8_t id, std::string reason) {
     return commands_.push(KickCommand{id, std::move(reason)});
 }
 
+bool CoopSession::setLobbyReady(bool ready) { return send(SetLobbyReady{ready}); }
+
+bool CoopSession::updateProfile(Identity identity) {
+    return identityValid(identity) && send(UpdateProfile{std::move(identity)});
+}
+
+bool CoopSession::updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty) {
+    const UpdateLobbyConfig config{rules, level, difficulty};
+    return !encode({0, config}).empty() && view().mode == SessionMode::hosting && send(config);
+}
+
+bool CoopSession::startMatch(bool force) {
+    return view().mode == SessionMode::hosting && send(StartMatch{force});
+}
+
+bool CoopSession::returnToLobby() {
+    return view().mode == SessionMode::hosting && send(ReturnToLobby{});
+}
+
+bool CoopSession::joinMatch() {
+    const auto current = view();
+    return current.mode == SessionMode::client && current.lobby.inMatch &&
+        send(JoinMatch{}, current.epoch, current.level.sessionGeneration);
+}
+
 bool CoopSession::changeLevel(std::uint8_t index, std::uint8_t difficulty) {
-    if (index >= kLevelNames.size() || difficulty > 2) return false;
+    if (index >= kLevelNames.size() || difficulty > 2 || view().mode != SessionMode::hosting) return false;
     return send(LevelChange{index, difficulty, 1, kLevelNames[index]});
 }
 
@@ -229,7 +262,7 @@ void CoopSession::emit(const Message& message) {
     if (const auto* chat = std::get_if<ChatMessage>(&message)) {
         const auto& slot = state_.lobby.slots[chat->senderId];
         const auto name = slot.occupied ? slot.identity.name : "Player " + std::to_string(chat->senderId);
-        state_.chat.push_back({name, chat->text, slot.identity.color});
+        state_.chat.push_back({name, chat->text, slot.identity.color, now_});
         if (state_.chat.size() > 100) state_.chat.pop_front();
     }
     pendingEvents_.push_back({state_.level.sessionGeneration, now_, message, state_.epoch});
@@ -279,8 +312,8 @@ void CoopSession::admit(Endpoint endpoint, const JoinRequest& request) {
     const auto existing = idFor(endpoint);
     if (existing != kNoPlayer) return;
     std::uint8_t id = 1;
-    while (id < state_.lobby.rules.maxPlayers && members_[id]) ++id;
-    if (id == state_.lobby.rules.maxPlayers) {
+    while (id < kMaxPlayers && members_[id]) ++id;
+    if (id == kMaxPlayers || playerCount() >= state_.lobby.rules.maxPlayers) {
         sendTo(endpoint, JoinReject{request.nonce, "Lobby is full"});
         transport_.retire(endpoint, now_);
         return;
@@ -290,8 +323,8 @@ void CoopSession::admit(Endpoint endpoint, const JoinRequest& request) {
     state_.lobby.slots[id] = {true, false, true, request.identity, ++nextIncarnation_};
     sendTo(endpoint, JoinAccept{request.nonce, id});
     sendTo(endpoint, state_.level);
-    for (const auto& item : persistentItems_) sendTo(endpoint, item);
     updateLobby();
+    for (const auto& item : persistentItems_) sendTo(endpoint, item);
     logStatus(request.identity.name + " joined slot " + std::to_string(id));
 }
 
@@ -363,19 +396,34 @@ void CoopSession::handleClient(Packet packet) {
     } else if (const auto* level = std::get_if<LevelChange>(&packet.message)) {
         if (level->sessionGeneration == packet.generation &&
             (state_.level.sessionGeneration == 0 || newer(packet.generation, state_.level.sessionGeneration))) {
-            applyLevel(*level);
+            // Reliable delivery preserves order, but the paired lobby packet may
+            // arrive on a later tick. Publish both together to the engine.
+            pendingLevel_ = *level;
         }
+    } else if (const auto* lobby = std::get_if<LobbyState>(&packet.message)) {
+        const bool transitionPending = pendingLevel_ && pendingLevel_->sessionGeneration == packet.generation;
+        if (transitionPending) {
+            if (pendingLevel_->levelIndex != lobby->levelIndex || pendingLevel_->difficulty != lobby->difficulty) return;
+            applyLevel(std::move(*pendingLevel_));
+            pendingLevel_.reset();
+        }
+        if (packet.generation != state_.level.sessionGeneration || packet.generation == 0) return;
+        for (std::size_t id = 0; id < kMaxPlayers; ++id) {
+            if (!lobby->slots[id].occupied ||
+                state_.lobby.slots[id].incarnation != lobby->slots[id].incarnation) playerSeqs_[id].reset();
+        }
+        if (!lobby->inMatch) state_.matchJoined = false;
+        else if (receivedLobby_ && !state_.lobby.inMatch) state_.matchJoined = true;
+        receivedLobby_ = true;
+        state_.lobby = *lobby;
+        if (!lobby->inMatch) {
+            state_.level.levelIndex = lobby->levelIndex;
+            state_.level.difficulty = lobby->difficulty;
+            state_.level.levelName = kLevelNames[lobby->levelIndex];
+        }
+        emit(*lobby);
     } else if (packet.generation == state_.level.sessionGeneration && packet.generation != 0) {
-        if (const auto* lobby = std::get_if<LobbyState>(&packet.message)) {
-            for (std::size_t id = 0; id < kMaxPlayers; ++id) {
-                if (!lobby->slots[id].occupied ||
-                    state_.lobby.slots[id].incarnation != lobby->slots[id].incarnation) playerSeqs_[id].reset();
-            }
-            state_.lobby = *lobby;
-            emit(*lobby);
-        } else {
-            dispatch(std::move(packet.message), kHostId, false);
-        }
+        dispatch(std::move(packet.message), kHostId, false);
     }
 }
 
@@ -393,6 +441,20 @@ void CoopSession::applyLevel(LevelChange level) {
     emit(state_.level);
 }
 
+void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty) {
+    state_.lobby.inMatch = state_.matchJoined = inMatch;
+    state_.lobby.levelIndex = index;
+    state_.lobby.difficulty = difficulty;
+    if (!inMatch) {
+        for (std::size_t id = 1; id < kMaxPlayers; ++id) state_.lobby.slots[id].lobbyReady = false;
+    }
+    auto generation = state_.level.sessionGeneration + 1;
+    if (!generation) ++generation;
+    applyLevel({index, difficulty, generation, kLevelNames[index]});
+    broadcast(state_.level);
+    updateLobby();
+}
+
 void CoopSession::applyPlayer(const PlayerState& state) {
     auto& slot = state_.lobby.slots[state.playerId];
     slot.alive = (state.flags & Alive) != 0;
@@ -401,10 +463,25 @@ void CoopSession::applyPlayer(const PlayerState& state) {
 }
 
 void CoopSession::dispatch(Message message, std::uint8_t sender, bool hostSide) {
+    const bool lobbyMessage = std::holds_alternative<SetLobbyReady>(message) ||
+        std::holds_alternative<UpdateProfile>(message);
+    if (!state_.lobby.inMatch && !lobbyMessage && !std::holds_alternative<ChatMessage>(message)) return;
     bool relay = hostSide;
     bool accepted = std::visit([&](auto& event) -> bool {
         using T = std::decay_t<decltype(event)>;
-        if constexpr (std::is_same_v<T, ReadyState>) {
+        if constexpr (std::is_same_v<T, SetLobbyReady>) {
+            if (hostSide && sender != kHostId && !state_.lobby.inMatch) {
+                state_.lobby.slots[sender].lobbyReady = event.ready;
+                updateLobby();
+            }
+            return false;
+        } else if constexpr (std::is_same_v<T, UpdateProfile>) {
+            if (hostSide && !state_.lobby.inMatch) {
+                state_.lobby.slots[sender].identity = std::move(event.identity);
+                updateLobby();
+            }
+            return false;
+        } else if constexpr (std::is_same_v<T, ReadyState>) {
             if (!hostSide) return false;
             state_.lobby.slots[sender].ready = event.ready;
             updateLobby();
@@ -474,14 +551,44 @@ void CoopSession::handleLocal(Message message) {
     }
     if (auto* level = std::get_if<LevelChange>(&message)) {
         if (!hosting || level->levelIndex >= kLevelNames.size() || level->difficulty > 2) return;
-        level->sessionGeneration = state_.level.sessionGeneration + 1;
-        if (!level->sessionGeneration) ++level->sessionGeneration;
-        level->levelName = kLevelNames[level->levelIndex];
-        applyLevel(*level);
-        broadcast(*level);
+        if (state_.lobby.inMatch) transition(true, level->levelIndex, level->difficulty);
+        else handleLocal(UpdateLobbyConfig{state_.lobby.rules, level->levelIndex, level->difficulty});
+        return;
+    }
+    if (const auto* config = std::get_if<UpdateLobbyConfig>(&message)) {
+        if (!hosting || state_.lobby.inMatch || config->rules.maxPlayers < playerCount() ||
+            encode({0, *config}).empty()) return;
+        auto& lobby = state_.lobby;
+        lobby.rules = config->rules;
+        lobby.levelIndex = state_.level.levelIndex = config->levelIndex;
+        lobby.difficulty = state_.level.difficulty = config->difficulty;
+        state_.level.levelName = kLevelNames[config->levelIndex];
         updateLobby();
         return;
     }
+    if (const auto* start = std::get_if<StartMatch>(&message)) {
+        if (hosting && !state_.lobby.inMatch && (start->force ||
+            std::all_of(state_.lobby.slots.begin() + 1, state_.lobby.slots.end(),
+                [](const Slot& slot) { return !slot.occupied || slot.lobbyReady; }))) {
+            transition(true, state_.lobby.levelIndex, state_.lobby.difficulty);
+        }
+        return;
+    }
+    if (std::holds_alternative<ReturnToLobby>(message)) {
+        if (hosting && state_.lobby.inMatch) transition(false, state_.lobby.levelIndex, state_.lobby.difficulty);
+        return;
+    }
+    if (std::holds_alternative<JoinMatch>(message)) {
+        if (!hosting && state_.lobby.inMatch) state_.matchJoined = true;
+        return;
+    }
+    if (std::holds_alternative<SetLobbyReady>(message) || std::holds_alternative<UpdateProfile>(message)) {
+        if (state_.lobby.inMatch || encode({0, message}).empty()) return;
+        if (hosting) dispatch(std::move(message), id, true);
+        else sendTo(server_, message);
+        return;
+    }
+    if (!state_.matchJoined && !std::holds_alternative<ChatMessage>(message)) return;
 
     bool allowed = std::visit([&](auto& event) -> bool {
         using T = std::decay_t<decltype(event)>;
@@ -556,7 +663,8 @@ void CoopSession::discoveryTick() {
             const auto* ping = std::get_if<DiscoveryPing>(&packet->message);
             if (!ping) continue;
             const DiscoveryPong pong{ping->nonce, kProtocolVersion, gamePort_, state_.level.levelIndex,
-                playerCount(), state_.lobby.rules.maxPlayers, state_.lobby.slots[0].identity.name, state_.level.levelName};
+                playerCount(), state_.lobby.rules.maxPlayers, state_.lobby.slots[0].identity.name,
+                state_.level.levelName, state_.lobby.inMatch};
             const auto bytes = encode({0, pong});
             discovery_->send(datagram->from, bytes);
         } else if (auto* pong = std::get_if<DiscoveryPong>(&packet->message);

@@ -2,6 +2,7 @@
 
 #include "net/protocol.h"
 
+#include <functional>
 #include <memory>
 
 namespace df::game {
@@ -17,6 +18,9 @@ struct LocalPlayerSnapshot {
     bool loading{};
     std::uint64_t levelInstance{}; // Changes when the engine replaces the level object store.
     bool missionComplete{};
+    // Front end: title screen, main menu or one of its submenus. False in a level, in the
+    // opening intro and in the briefing or cutscene screens between missions.
+    bool inMainMenu{};
 };
 struct RemotePlayerVisual {
     net::Identity identity;
@@ -38,7 +42,8 @@ using EngineEvent = std::variant<InfEvent, net::ItemKeyGoalEvent, net::EnemyDama
 // All gameplay calls happen on the Jedi main thread. A remote handle belongs to
 // the current loaded level. The bridge invalidates outstanding handles at unload.
 // Recorded local events must exclude effects caused by applying network events.
-// loadLevel returns true once the engine accepts the load request.
+// loadLevel returns true once the engine accepts the load request. It warps a running
+// mission, or starts one directly from the main menu; anywhere else it returns false.
 class IEngineBridge {
 public:
     virtual ~IEngineBridge() = default;
@@ -68,6 +73,11 @@ public:
     virtual std::optional<RespawnLocation> chooseRespawn(std::uint8_t playerId) const = 0;
     virtual void respawnLocal(const RespawnLocation& location) = 0;
     virtual void showHudMessage(std::string_view) {} // optional native HUD line
+    // Called on the KEX main thread when the native MULTIJUGADOR menu entry is activated.
+    virtual void setOpenMultiplayerCallback(std::function<void()>) {}
+    // Aborts the running mission back to the main menu, like the pause menu does.
+    virtual bool returnToMainMenu() { return false; }
+    virtual void openMainMenu() {}
 };
 
 using GameTick = void (*)(void* context);

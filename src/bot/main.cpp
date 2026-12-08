@@ -13,7 +13,8 @@ namespace {
 using namespace df::net;
 enum class Pattern { orbit, patrol, follow };
 struct Options {
-    bool host{};
+    bool host{}, inMatch{true}, exerciseLobby{};
+    unsigned startWhenReady{};
     std::string address{"127.0.0.1"};
     std::string name;
     std::uint16_t port{kGamePort};
@@ -50,9 +51,18 @@ std::optional<unsigned> number(std::wstring_view text) {
 
 std::optional<Options> arguments(int argc, wchar_t** argv) {
     Options opts;
-    for (int i = 1; i < argc; i += 2) {
-        if (i + 1 == argc) return std::nullopt;
-        const std::wstring_view flag = argv[i], value = argv[i + 1];
+    for (int i = 1; i < argc;) {
+        const std::wstring_view flag = argv[i++];
+        if (flag == L"--in-match" || flag == L"--lobby") {
+            opts.inMatch = flag == L"--in-match";
+            continue;
+        }
+        if (flag == L"--exercise-lobby") {
+            opts.exerciseLobby = true;
+            continue;
+        }
+        if (i == argc) return std::nullopt;
+        const std::wstring_view value = argv[i++];
         if (flag == L"--mode") {
             if (value != L"host" && value != L"client") return std::nullopt;
             opts.host = value == L"host";
@@ -72,6 +82,7 @@ std::optional<Options> arguments(int argc, wchar_t** argv) {
             if (flag == L"--port" && *v > 0 && *v <= 65535) opts.port = static_cast<std::uint16_t>(*v);
             else if (flag == L"--count" && *v >= 1 && *v < kMaxPlayers) opts.count = *v;
             else if (flag == L"--level" && *v < kLevelNames.size()) opts.level = *v;
+            else if (flag == L"--start-when-ready" && *v >= 1 && *v <= kMaxPlayers) opts.startWhenReady = *v;
             else if (flag == L"--duration" && *v > 0) opts.duration = *v;
             else return std::nullopt;
         }
@@ -118,13 +129,17 @@ std::size_t occupied(const SessionView& view) {
 struct Bot {
     CoopSession session;
     std::string name, previousStatus;
+    bool lobbyConfigured{}, sawLobby{}, sawMatch{}, toggledOff{};
+    std::uint64_t readyAt{};
+    std::array<bool, kMaxPlayers> everReady{}, toggled{};
+    std::size_t readyCount{}, profileCount{};
     std::optional<PlayerState> leader;
     std::size_t lastRoster{}, peakRoster{};
     std::uint32_t seq{}, generation{};
     std::uint64_t nextMove{}, nextShot{}, nextChat{}, snapshots{}, chats{}, projectiles{};
     std::array<std::uint64_t, kMaxPlayers> snapshotsFrom{};
 
-    void update(std::uint64_t now, std::uint64_t started, Pattern pattern, unsigned index) {
+    void update(std::uint64_t now, std::uint64_t started, const Options& opts, unsigned index) {
         session.tick(now);
         const auto view = session.view();
         if (view.status != previousStatus) {
@@ -150,6 +165,69 @@ struct Bot {
             }
         }
         if (!view.connected() || view.level.sessionGeneration == 0) return;
+        if (!view.lobby.slots[view.localId].occupied) return;
+        if (!view.lobby.inMatch) {
+            if (!sawLobby) std::cout << name << " | inMatch=false generation=" << view.level.sessionGeneration << '\n';
+            sawLobby = true;
+            const bool host = view.mode == SessionMode::hosting;
+            const auto updateTestProfile = [&] {
+                auto profile = view.lobby.slots[view.localId].identity;
+                profile.name = "Ready-" + std::to_string(view.localId);
+                profile.sprite = static_cast<std::uint8_t>(7 - view.localId);
+                profile.color = {static_cast<std::uint8_t>(200 - view.localId * 11), 90, 180};
+                session.updateProfile(std::move(profile));
+            };
+            if (!lobbyConfigured) {
+                lobbyConfigured = true;
+                toggledOff = false;
+                if (host && opts.exerciseLobby) {
+                    updateTestProfile();
+                    session.updateLobbyConfig(view.lobby.rules, 4, 2);
+                }
+                if (!host) session.setLobbyReady(true);
+                if (opts.exerciseLobby && !host) readyAt = now + 250;
+            }
+            if (readyAt && now >= readyAt) {
+                session.setLobbyReady(toggledOff);
+                if (toggledOff) {
+                    updateTestProfile();
+                    readyAt = 0;
+                } else {
+                    toggledOff = true;
+                    readyAt = now + 250;
+                }
+            }
+            if (host) {
+                readyCount = std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
+                    [](const Slot& slot) { return slot.occupied && slot.lobbyReady; });
+                profileCount = 0;
+                for (std::size_t id = 0; id < kMaxPlayers; ++id) {
+                    const auto& slot = view.lobby.slots[id];
+                    if (id > 0 && slot.occupied) {
+                        toggled[id] |= everReady[id] && !slot.lobbyReady;
+                        everReady[id] |= slot.lobbyReady;
+                    }
+                    if (slot.occupied && slot.identity.name == "Ready-" + std::to_string(id) &&
+                        slot.identity.sprite == 7 - id &&
+                        slot.identity.color == Color{static_cast<std::uint8_t>(200 - id * 11), 90, 180}) ++profileCount;
+                }
+                if (opts.startWhenReady && count >= opts.startWhenReady && readyCount == count &&
+                    (!opts.exerciseLobby || profileCount == count)) {
+                    session.startMatch();
+                }
+            }
+            return;
+        }
+        if (!sawMatch) {
+            sawMatch = true;
+            std::cout << name << " | inMatch=true generation=" << view.level.sessionGeneration
+                      << " level=" << unsigned(view.level.levelIndex) << " difficulty=" << unsigned(view.level.difficulty) << '\n';
+        }
+        lobbyConfigured = false;
+        if (!view.matchJoined) {
+            session.joinMatch();
+            return;
+        }
         if (generation != view.level.sessionGeneration) {
             generation = view.level.sessionGeneration;
             session.send(ReadyState{true});
@@ -161,11 +239,11 @@ struct Bot {
         }
         if (now < nextMove) return;
         nextMove = nextMove ? now + 36 - (now - nextMove) % 36 : now + 36;
-        const auto point = motion(pattern, double(now - started) / 1000, index, leader);
+        const auto point = motion(opts.pattern, double(now - started) / 1000, index, leader);
         const double radians = std::atan2(point.dx, point.dz);
         const auto yaw = static_cast<Angle>(static_cast<int>(std::lround(radians * 16384 /
             (2 * std::numbers::pi))) & 16383);
-        const Fixed posY = (leader && pattern == Pattern::follow) ? leader->pos.y : 0;
+        const Fixed posY = (leader && opts.pattern == Pattern::follow) ? leader->pos.y : 0;
         PlayerState snapshot;
         snapshot.playerId = view.localId;
         snapshot.seq = ++seq;
@@ -174,7 +252,7 @@ struct Bot {
         snapshot.pos = {fixed(point.x), posY, fixed(point.z)};
         snapshot.vel = {fixed(point.dx), 0, fixed(point.dz)};
         snapshot.yaw = yaw;
-        snapshot.sectorId = leader && pattern == Pattern::follow ? leader->sectorId : 0;
+        snapshot.sectorId = leader && opts.pattern == Pattern::follow ? leader->sectorId : 0;
         snapshot.weaponId = 1;
         if (now >= nextShot) {
             nextShot = now + 1000 + index * 75;
@@ -195,7 +273,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--help") {
         std::cout << "coop_bot --mode client --host 127.0.0.1 --port 27015 --count 1..7 "
                      "--pattern orbit|patrol|follow --name Bot [--duration seconds]\n"
-                     "coop_bot --mode host --port 27015 --level 0 --name DedicatedTestHost [--duration seconds]\n";
+                     "coop_bot --mode host --port 27015 --level 0 --name DedicatedTestHost [--duration seconds]\n"
+                     "         [--lobby | --in-match] [--start-when-ready players] [--exercise-lobby]\n";
         return 0;
     }
     const auto opts = arguments(argc, argv);
@@ -217,7 +296,7 @@ int wmain(int argc, wchar_t** argv) {
         Identity identity{bot->name, static_cast<std::uint8_t>(i % kSprites.size()),
             {static_cast<std::uint8_t>(79 + i * 22), static_cast<std::uint8_t>(212 - i * 12), 226}};
         const bool ok = opts->host ?
-            bot->session.host(opts->port, identity, {}, static_cast<std::uint8_t>(opts->level)) :
+            bot->session.host(opts->port, identity, {}, static_cast<std::uint8_t>(opts->level), 1, opts->inMatch && !opts->startWhenReady) :
             bot->session.join(*destination, identity);
         if (!ok) {
             std::cerr << bot->name << " | " << bot->session.view().status << '\n';
@@ -232,7 +311,7 @@ int wmain(int argc, wchar_t** argv) {
         unsigned index{};
         bool running{};
         for (auto& bot : bots) {
-            bot->update(now, started, opts->pattern, index++);
+            bot->update(now, started, *opts, index++);
             const auto mode = bot->session.view().mode;
             running |= mode == SessionMode::joining || mode == SessionMode::client || mode == SessionMode::hosting;
         }
@@ -245,6 +324,8 @@ int wmain(int argc, wchar_t** argv) {
         joined &= bot->peakRoster > 0;
         bot->session.disconnect();
         std::cout << bot->name << " | summary peak_roster=" << bot->peakRoster
+                  << " lobby_ready=" << bot->readyCount << " profiles=" << bot->profileCount
+                  << " toggled=" << std::count(bot->toggled.begin(), bot->toggled.end(), true)
                   << " snapshots=" << bot->snapshots << " chat=" << bot->chats
                   << " projectiles=" << bot->projectiles << " snapshot_peers="
                   << std::count_if(bot->snapshotsFrom.begin(), bot->snapshotsFrom.end(), [](auto n) { return n > 0; })

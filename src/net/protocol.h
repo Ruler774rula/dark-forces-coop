@@ -11,7 +11,7 @@
 namespace df::net {
 inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
 inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
-inline constexpr std::uint16_t kProtocolVersion = 1, kGamePort = 27015, kDiscoveryPort = 27016;
+inline constexpr std::uint16_t kProtocolVersion = 2, kGamePort = 27015, kDiscoveryPort = 27016;
 inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
 
 inline constexpr std::array kSprites{
@@ -48,6 +48,7 @@ struct DiscoveryPong {
     std::uint16_t protocolVersion{kProtocolVersion}, gamePort{kGamePort};
     std::uint8_t levelIndex{}, playerCount{}, maxPlayers{8};
     std::string serverName, levelName;
+    bool inMatch{};
 };
 struct JoinRequest { std::uint32_t nonce{}; Identity identity; };
 struct JoinAccept { std::uint32_t nonce{}; std::uint8_t playerId{}; };
@@ -61,8 +62,14 @@ struct Slot {
     Identity identity;
     std::uint32_t incarnation{};
     std::uint16_t health{100}, shields{}, pingMs{};
+    bool lobbyReady{};
 };
-struct LobbyState { Rules rules; std::array<Slot, kMaxPlayers> slots; };
+struct LobbyState {
+    Rules rules;
+    std::array<Slot, kMaxPlayers> slots{};
+    bool inMatch{};
+    std::uint8_t levelIndex{}, difficulty{1};
+};
 struct LevelChange {
     std::uint8_t levelIndex{}, difficulty{};
     std::uint32_t sessionGeneration{};
@@ -121,11 +128,18 @@ struct PlayerCombatEvent {
 };
 struct ChatMessage { std::uint8_t senderId{}; std::string text; };
 struct ReadyState { bool ready{}; };
+struct SetLobbyReady { bool ready{}; };
+struct UpdateProfile { Identity identity; };
+struct UpdateLobbyConfig { Rules rules; std::uint8_t levelIndex{}, difficulty{1}; };
+struct StartMatch { bool force{}; };
+struct ReturnToLobby {};
+struct JoinMatch {};
 
 using Message = std::variant<DiscoveryPing, DiscoveryPong, JoinRequest, JoinAccept, JoinReject,
     Disconnect, Kick, Ping, Pong, LobbyState, LevelChange, PlayerState, WorldInfEvent,
     ElevatorSync, ItemKeyGoalEvent, EnemySnapshot, EnemyDamageEvent, ProjectileSpawnEvent,
-    ExplosionEvent, PlayerCombatEvent, ChatMessage, ReadyState>;
+    ExplosionEvent, PlayerCombatEvent, ChatMessage, ReadyState, SetLobbyReady, UpdateProfile, UpdateLobbyConfig, StartMatch,
+    ReturnToLobby, JoinMatch>;
 struct Packet {
     std::uint32_t generation{};
     Message message;

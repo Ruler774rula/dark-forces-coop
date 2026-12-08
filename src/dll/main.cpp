@@ -5,7 +5,9 @@
 #include <windows.h>
 #include <MinHook.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 
 namespace {
@@ -17,6 +19,19 @@ std::filesystem::path moduleDirectory() {
     const auto length = GetModuleFileNameW(dllModule, file, static_cast<DWORD>(std::size(file)));
     if (!length || length == std::size(file)) return std::filesystem::current_path();
     return std::filesystem::path(file).parent_path();
+}
+
+template<class Bridge>
+void bindMultiplayer(Bridge& engine, df::ui::Overlay& overlay) {
+    if constexpr (requires { engine.setOpenMultiplayerCallback(std::function<void()>{}); }) {
+        engine.setOpenMultiplayerCallback([&overlay] {
+            overlay.setNativeMultiplayerAvailable(true);
+            overlay.openMultiplayer();
+        });
+        const auto hooks = engine.hookStatus();
+        overlay.setNativeMultiplayerAvailable(std::any_of(hooks.begin(), hooks.end(),
+            [](const df::game::HookStatus& hook) { return hook.name == "Main menu button" && hook.resolved; }));
+    }
 }
 
 struct Runtime {
@@ -71,7 +86,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DfCoopInitialize() {
             df::Logger::instance().write(df::LogLevel::error, "MinHook initialization failed");
             return FALSE;
         }
-        runtime->bridge->installHooks();
+        if (runtime->bridge->installHooks()) bindMultiplayer(*runtime->bridge, runtime->overlay);
         if (!runtime->overlay.install()) {
             runtime->bridge->uninstallHooks();
             df::Logger::instance().write(df::LogLevel::error, "D3D11 overlay setup failed");

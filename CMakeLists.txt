@@ -20,7 +20,10 @@ FetchContent_Declare(imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
     GIT_TAG v1.91.8
     GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(minhook imgui)
+FetchContent_Declare(stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799)
+FetchContent_MakeAvailable(minhook imgui stb)
 
 add_library(imgui STATIC
     "${imgui_SOURCE_DIR}/imgui.cpp"
@@ -68,7 +71,8 @@ set_target_properties(dxgi PROPERTIES ARCHIVE_OUTPUT_NAME df_dxgi_proxy)
 target_include_directories(dxgi PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 df_binary(dxgi)
 
-add_library(df_coop SHARED src/dll/main.cpp src/game/engine_bridge.cpp src/ui/overlay.cpp)
+add_library(df_coop SHARED src/dll/main.cpp src/game/engine_bridge.cpp src/ui/overlay.cpp src/ui/game_assets.cpp)
+target_include_directories(df_coop SYSTEM PRIVATE "${stb_SOURCE_DIR}")
 if(MSVC)
     set(df_system_dxgi dxgi.lib)
 else()

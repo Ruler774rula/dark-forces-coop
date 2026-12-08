@@ -68,7 +68,7 @@ public:
     }
     void value(Slot& v) {
         value(v.occupied);
-        if (v.occupied) (*this)(v.ready, v.alive, v.identity, v.incarnation, v.health, v.shields, v.pingMs);
+        if (v.occupied) (*this)(v.ready, v.alive, v.lobbyReady, v.identity, v.incarnation, v.health, v.shields, v.pingMs);
     }
     void value(ElevatorState& v) { (*this)(v.id, v.height, v.state); }
     void value(EnemyState& v) { (*this)(v.enemyNetId, v.pos, v.yaw, v.sectorId, v.animState, v.frame, v.hp, v.flags); }
@@ -134,6 +134,7 @@ void fields(Archive<R>& a, T& m) {
         a(m.nonce, m.protocolVersion, m.gamePort, m.levelIndex, m.playerCount, m.maxPlayers);
         a.string(m.serverName, kMaxName);
         a.string(m.levelName, 48);
+        a(m.inMatch);
         a.ok &= m.gamePort != 0 && m.levelIndex <= kLastLevel && m.maxPlayers >= 2 &&
             m.maxPlayers <= kMaxPlayers && m.playerCount <= m.maxPlayers;
     } else if constexpr (std::same_as<T, JoinRequest>) {
@@ -148,7 +149,10 @@ void fields(Archive<R>& a, T& m) {
     } else if constexpr (std::same_as<T, Disconnect> || std::same_as<T, Kick>) {
         a.string(m.reason, kMaxChat);
     } else if constexpr (std::same_as<T, LobbyState>) {
-        a(m.rules, m.slots);
+        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty);
+        std::size_t occupied{};
+        for (const auto& slot : m.slots) occupied += slot.occupied;
+        a.ok &= occupied <= m.rules.maxPlayers && m.levelIndex <= kLastLevel && m.difficulty <= 2;
     } else if constexpr (std::same_as<T, LevelChange>) {
         a(m.levelIndex, m.difficulty, m.sessionGeneration);
         a.string(m.levelName, 48);
@@ -188,8 +192,15 @@ void fields(Archive<R>& a, T& m) {
         a.player(m.senderId);
         a.string(m.text, kMaxChat);
         a.ok &= !m.text.empty();
-    } else if constexpr (std::same_as<T, ReadyState>) {
+    } else if constexpr (std::same_as<T, ReadyState> || std::same_as<T, SetLobbyReady>) {
         a(m.ready);
+    } else if constexpr (std::same_as<T, UpdateProfile>) {
+        a(m.identity);
+    } else if constexpr (std::same_as<T, UpdateLobbyConfig>) {
+        a(m.rules, m.levelIndex, m.difficulty);
+        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2;
+    } else if constexpr (std::same_as<T, StartMatch>) {
+        a(m.force);
     }
 }
 

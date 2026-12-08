@@ -1,4 +1,5 @@
 #include "ui/overlay.h"
+#include "ui/game_assets.h"
 
 #include "common/config.h"
 #include "common/logger.h"
@@ -47,6 +48,29 @@ using SdlGetMouseState = std::uint32_t (*)(int*, int*);
 constexpr std::size_t kPresentIndex = 8, kResizeIndex = 13;
 constexpr ImVec4 kAmber{1.0f, 0.73f, 0.30f, 1.0f};
 constexpr ImVec4 kCyan{0.29f, 0.83f, 0.89f, 1.0f};
+constexpr ImVec4 kGreen{0.49f, 0.84f, 0.55f, 1.0f};
+constexpr std::array kCharacters{
+    "Comando", "Crix Madine", "Boba Fett", "Soldado de asalto",
+    "Oficial imperial", "Ree-Yees", "Bossk", "Guardia gamorreano"
+};
+constexpr std::array kMissions{
+    "Base secreta", "Talay: base Tak", "Ciudad de Anoat", "Centro de investigación",
+    "Minas de Gromas", "Centro de detención", "Ramsees Hed", "Fábrica de robótica",
+    "Nar Shaddaa", "Nave de Jabba", "Ciudad Imperial", "Estación de combustible",
+    "Executor", "Arc Hammer"
+};
+constexpr std::array kDifficulty{"Fácil", "Medio", "Difícil"};
+
+template<class Snapshot>
+bool inMainMenu(const Snapshot& local) {
+    if constexpr (requires { local.inMainMenu; }) return local.inMainMenu;
+    return !local.loaded && !local.loading;
+}
+
+ImTextureID textureId(const GameTexture& texture) {
+    return reinterpret_cast<ImTextureID>(texture.view.Get());
+}
+
 
 struct WindowMessage {
     HWND window{};
@@ -54,6 +78,19 @@ struct WindowMessage {
     WPARAM wParam{};
     LPARAM lParam{};
 };
+struct SdlKeyboardEvent {
+    std::uint32_t type{}, timestamp{}, windowId{};
+    std::uint8_t state{}, repeat{}, padding1{}, padding2{};
+    std::int32_t scancode{}, symbol{};
+    std::uint16_t modifiers{}, padding3{};
+    std::uint32_t unused{};
+};
+struct SdlEvent {
+    SdlKeyboardEvent key;
+    std::array<std::uint8_t, 24> padding{};
+};
+static_assert(sizeof(SdlEvent) == 56 && offsetof(SdlKeyboardEvent, symbol) == 20);
+
 struct VtableTargets { void* present{}; void* resize{}; };
 
 VtableTargets findTargets() {
@@ -156,6 +193,9 @@ public:
         return true;
     }
 
+    void openMultiplayer() { openMultiplayerRequested_ = true; }
+    void setNativeMultiplayerAvailable(bool available) { nativeMultiplayerAvailable_ = available; }
+
     void shutdown() {
         rendering_.store(false, std::memory_order_release);
         if (companionThread_.joinable()) companionThread_.join();
@@ -173,6 +213,28 @@ public:
 
 private:
     static inline thread_local bool inCompanionPresent_{};
+
+    void setScreen(OverlayScreen screen) {
+        screen_ = screen;
+        if (screen != OverlayScreen::None) chatOpen_ = false;
+    }
+
+    bool menuVisible() const { return screen_.load() != OverlayScreen::None; }
+
+    void toggleQuickMenu() {
+        const auto current = screen_.load();
+        if (current == OverlayScreen::QuickMenu) setScreen(previousScreen_.exchange(OverlayScreen::None));
+        else {
+            previousScreen_ = current;
+            setScreen(OverlayScreen::QuickMenu);
+        }
+    }
+
+    void closeChat() {
+        chatOpen_ = false;
+        chatInput_[0] = 0;
+    }
+
 
     void installSdlInputHooks() {
         HMODULE sdl = GetModuleHandleW(L"SDL2.dll");
@@ -209,7 +271,7 @@ private:
     // Runs strictly on the SDL main thread inside SDL_PollEvent so mouse grab,
     // relative mode, and cursor visibility switch cleanly without thread races.
     void syncSdlInputMode() {
-        const bool show = visible_.load(std::memory_order_acquire);
+        const bool show = menuVisible();
         if (show == sdlLastVisible_) return;
         sdlLastVisible_ = show;
         if (show) {
@@ -226,32 +288,56 @@ private:
     }
 
     static bool isSdlInputEvent(std::uint32_t type) {
-        return (type >= 0x300u && type <= 0x304u) || // keyboard / text input
+        return (type >= 0x300u && type <= 0x305u) || // keyboard / text input
                (type >= 0x400u && type <= 0x403u) || // mouse motion / buttons / wheel
                (type >= 0x600u && type <= 0x655u);   // joystick / gamepad
     }
 
     static int onSdlPollEvent(void* event) {
         auto* self = active_.load(std::memory_order_acquire);
-        if (self && self->rendering_.load(std::memory_order_acquire)) {
-            self->syncSdlInputMode();
-        }
-        while (true) {
-            const int has = realSdlPollEvent_(event);
-            if (!has || !event || !self || !self->rendering_.load(std::memory_order_acquire)) return has;
-            const auto type = *reinterpret_cast<const std::uint32_t*>(event);
-            if (self->visible_.load(std::memory_order_acquire) && isSdlInputEvent(type)) {
-                continue; // Keep all gameplay input isolated while the F9 menu is open.
+        if (!self || !self->rendering_.load() || !event) return realSdlPollEvent_(event);
+        self->syncSdlInputMode();
+        // Release keys already delivered to gameplay before suppressing subsequent
+        // key events so opening chat with a movement key held cannot leave it stuck.
+        if (self->menuVisible() || self->chatOpen_.load()) {
+            for (auto& key : self->sdlPressedKeys_) {
+                if (key.type) {
+                    key.type = 0x301u;
+                    key.state = key.repeat = 0;
+                    std::memcpy(event, &key, sizeof(key));
+                    key = {};
+                    return 1;
+                }
             }
-            return has;
         }
+        while (realSdlPollEvent_(event)) {
+            std::uint32_t type{};
+            std::memcpy(&type, event, sizeof(type));
+            const bool keyboard = type >= 0x300u && type <= 0x305u;
+            SdlKeyboardEvent key{};
+            if (type == 0x300u || type == 0x301u) {
+                std::memcpy(&key, event, sizeof(key));
+                if (type == 0x300u && !key.repeat && self->chatEligible_.load() && !self->menuVisible() &&
+                    !self->chatOpen_.load() && (key.symbol == 't' || key.symbol == 'y')) {
+                    self->chatOpen_ = true;
+                }
+            }
+            if ((self->menuVisible() && isSdlInputEvent(type)) ||
+                (keyboard && self->chatOpen_.load()) ||
+                (type >= 0x400u && type <= 0x403u && self->captureMouse_.load())) continue;
+            if (key.type && key.scancode >= 0 && key.scancode < static_cast<int>(self->sdlPressedKeys_.size())) {
+                self->sdlPressedKeys_[key.scancode] = type == 0x300u ? key : SdlKeyboardEvent{};
+            }
+            return 1;
+        }
+        return 0;
     }
 
     static int onSdlSetRelativeMouseMode(int enabled) {
         auto* self = active_.load(std::memory_order_acquire);
         if (self) {
             self->sdlWantRelative_.store(enabled, std::memory_order_release);
-            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            if (self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
                 return realSdlSetRelative_(0);
             }
         }
@@ -263,7 +349,7 @@ private:
         if (self) {
             self->sdlGrabWindow_ = window;
             self->sdlWantGrab_.store(grabbed, std::memory_order_release);
-            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            if (self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
                 realSdlSetGrab_(window, 0);
                 return;
             }
@@ -275,7 +361,7 @@ private:
         auto* self = active_.load(std::memory_order_acquire);
         if (self) {
             if (toggle >= 0) self->sdlWantCursor_.store(toggle, std::memory_order_release);
-            if (self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+            if (self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
                 return realSdlShowCursor_(1);
             }
         }
@@ -284,7 +370,7 @@ private:
 
     static void onSdlWarpMouseInWindow(void* window, int x, int y) {
         auto* self = active_.load(std::memory_order_acquire);
-        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
             return; // Never recenter cursor while user interacts with the F9 menu.
         }
         realSdlWarpMouse_(window, x, y);
@@ -292,7 +378,7 @@ private:
 
     static std::uint32_t onSdlGetRelativeMouseState(int* x, int* y) {
         auto* self = active_.load(std::memory_order_acquire);
-        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
             realSdlGetRelMouse_(nullptr, nullptr); // Drain delta so closing F9 does not snap camera.
             if (x) *x = 0;
             if (y) *y = 0;
@@ -304,7 +390,7 @@ private:
     static std::uint32_t onSdlGetMouseState(int* x, int* y) {
         auto* self = active_.load(std::memory_order_acquire);
         const auto buttons = realSdlGetMouse_(x, y);
-        if (self && self->rendering_.load(std::memory_order_acquire) && self->visible_.load(std::memory_order_acquire)) {
+        if (self && self->rendering_.load(std::memory_order_acquire) && self->menuVisible()) {
             return 0;
         }
         return buttons;
@@ -360,7 +446,7 @@ private:
             self->window_.load(std::memory_order_acquire) == window) {
             if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && (w == VK_F9 || w == VK_INSERT)) {
                 if (msg == WM_KEYDOWN && (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
-                    self->visible_.store(!self->visible_.load());
+                    self->toggleQuickMenu();
                 }
                 return 0;
             }
@@ -368,6 +454,15 @@ private:
                 self->f11Capture_.store(true, std::memory_order_release);
                 return 0;
             }
+            if (msg == WM_KEYDOWN && (w == 'T' || w == 'Y') && !self->menuVisible() &&
+                !self->chatOpen_.load() && self->chatEligible_.load() &&
+                (static_cast<std::uintptr_t>(l) & (1ull << 30)) == 0) {
+                self->chatOpen_ = true;
+                self->ignoreChatTriggerChar_ = true;
+                return 0;
+            }
+            if (msg == WM_CHAR && self->ignoreChatTriggerChar_.exchange(false) &&
+                (w == 't' || w == 'T' || w == 'y' || w == 'Y')) return 0;
             const bool keyboard = (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_IME_COMPOSITION;
             const bool mouse = (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
                                msg == WM_MOUSELEAVE || msg == WM_NCMOUSELEAVE;
@@ -375,7 +470,9 @@ private:
                 msg == WM_INPUTLANGCHANGE || msg == WM_DEVICECHANGE || msg == WM_CAPTURECHANGED) {
                 self->messages_.push({window, msg, w, l});
             }
-            if (self->visible_.load()) {
+            if (self->chatOpen_.load() && keyboard) return 0;
+            if (self->captureMouse_.load() && mouse) return 0;
+            if (self->menuVisible()) {
                 if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
                     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                     return TRUE;
@@ -424,6 +521,7 @@ private:
         io.IniFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         theme();
+        nativeAssets_.load(configPath_.parent_path(), device_.Get());
         platformReady_ = ImGui_ImplWin32_Init(window);
         rendererReady_ = platformReady_ && ImGui_ImplDX11_Init(device_.Get(), context_.Get());
         {
@@ -444,7 +542,7 @@ private:
 
     void releaseGraphics() {
         restoreWindow();
-        captureMouse_ = captureKeyboard_ = false;
+        captureMouse_ = false;
         (void)messages_.drain();
         target_.Reset();
         if (imgui_) {
@@ -456,6 +554,7 @@ private:
             if (previousContext != imgui_) ImGui::SetCurrentContext(previousContext);
             imgui_ = nullptr;
         }
+        nativeAssets_ = {};
         platformReady_ = rendererReady_ = false;
         context_.Reset();
         device_.Reset();
@@ -483,7 +582,24 @@ private:
             if (verb == "menu") {
                 int v = 1;
                 ss >> v;
-                visible_.store(v != 0, std::memory_order_release);
+                setScreen(v ? OverlayScreen::QuickMenu : OverlayScreen::None);
+            } else if (verb == "screen") {
+                std::string choice;
+                ss >> choice;
+                if (choice == "hub") setScreen(OverlayScreen::MultiplayerHub);
+                else if (choice == "browser") openBrowser();
+                else if (choice == "lobby") setScreen(OverlayScreen::Lobby);
+                else if (choice == "quick") setScreen(OverlayScreen::QuickMenu);
+                else if (choice == "none") setScreen(OverlayScreen::None);
+            } else if (verb == "chatopen") {
+                int open{};
+                if (ss >> open) {
+                    forceChat_ = open == 1;
+                    if (forceChat_) {
+                        setScreen(OverlayScreen::None);
+                        chatOpen_ = true;
+                    } else closeChat();
+                }
             } else if (verb == "tab") {
                 int t = 0;
                 ss >> t;
@@ -492,11 +608,13 @@ private:
                 int port = hostPort_;
                 ss >> port;
                 hostPort_ = std::clamp(port, 1, 65535);
+                std::string mode;
+                ss >> mode;
                 readProfile();
                 const auto local = manager_.local();
                 const std::uint8_t level = local.loaded ? local.levelIndex : 0;
                 const std::uint8_t diff = local.loaded ? local.difficulty : 1;
-                if (session_.host(static_cast<std::uint16_t>(hostPort_), config_.identity, config_.rules, level, diff)) {
+                if (session_.host(static_cast<std::uint16_t>(hostPort_), config_.identity, config_.rules, level, diff, mode != "lobby")) {
                     session_.startWorker();
                     Logger::instance().write(LogLevel::info, "Control command started host on port " + std::to_string(hostPort_));
                 }
@@ -507,7 +625,42 @@ private:
             } else if (verb == "capture") {
                 std::string path;
                 std::getline(ss >> std::ws, path);
-                if (!path.empty()) pendingCapturePath_ = path;
+                if (!path.empty()) {
+                    pendingCapturePath_ = path;
+                    captureFrames_ = 2;
+                }
+            } else if (verb == "startmatch") {
+                session_.startMatch(true);
+            } else if (verb == "retlobby") {
+                session_.returnToLobby();
+            } else if (verb == "openmain") {
+                const_cast<game::IEngineBridge&>(engine_).openMainMenu();
+            } else if (verb == "settings") {
+                int open = 1;
+                ss >> open;
+                openSettingsPopup_ = (open != 0);
+            } else if (verb == "click") {
+                if (auto* sdl = GetModuleHandleW(L"SDL2.dll")) {
+                    using PushEventFn = int (*)(void*);
+                    using GetTicksFn = std::uint32_t (*)();
+                    const auto rawPush = reinterpret_cast<void*>(GetProcAddress(sdl, "SDL_PushEvent"));
+                    const auto rawTicks = reinterpret_cast<void*>(GetProcAddress(sdl, "SDL_GetTicks"));
+                    auto pushEvent = reinterpret_cast<PushEventFn>(rawPush);
+                    auto getTicks = reinterpret_cast<GetTicksFn>(rawTicks);
+                    if (pushEvent) {
+                        struct SdlMouseBtn {
+                            std::uint32_t type, timestamp, windowID, which;
+                            std::uint8_t button, state, clicks, pad;
+                            std::int32_t x, y;
+                            std::uint8_t tail[28];
+                        };
+                        const std::uint32_t ts = getTicks ? getTicks() : 0;
+                        SdlMouseBtn down{0x401, ts, 1, 0, 1, 1, 1, 0, 960, 540, {}};
+                        SdlMouseBtn up{0x402, ts + 40, 1, 0, 1, 0, 1, 0, 960, 540, {}};
+                        pushEvent(&down);
+                        pushEvent(&up);
+                    }
+                }
             } else if (verb == "warp") {
                 int lvl = 0;
                 ss >> lvl;
@@ -526,21 +679,13 @@ private:
                     auto pushEvent = reinterpret_cast<PushEventFn>(rawPush);
                     auto getTicks = reinterpret_cast<GetTicksFn>(rawTicks);
                     if (pushEvent) {
-                        struct SdlKeyEvent {
-                            std::uint32_t type, timestamp, windowID;
-                            std::uint8_t state, repeat, pad2, pad3;
-                            std::int32_t scancode, sym;
-                            std::uint16_t mod, pad4;
-                            std::uint32_t unused;
-                            std::uint8_t tail[24];
-                        };
                         const std::uint32_t ts = getTicks ? getTicks() : 0;
                         if (verb == "keydown" || verb == "key") {
-                            SdlKeyEvent down{0x300, ts, 1, 1, 0, 0, 0, sc, sym, 0, 0, 0, {}};
+                            SdlEvent down{{0x300, ts, 1, 1, 0, 0, 0, sc, sym, 0, 0, 0}, {}};
                             pushEvent(&down);
                         }
                         if (verb == "keyup" || verb == "key") {
-                            SdlKeyEvent up{0x301, ts + 40, 1, 0, 0, 0, 0, sc, sym, 0, 0, 0, {}};
+                            SdlEvent up{{0x301, ts + 40, 1, 0, 0, 0, 0, sc, sym, 0, 0, 0}, {}};
                             pushEvent(&up);
                         }
                     }
@@ -628,14 +773,74 @@ private:
         return false;
     }
 
-    void drawUiFrame(bool visible) {
+    void drawUiFrame(GameAssets& assets) {
         const auto view = session_.view();
         const auto local = manager_.local();
-        if (view.connected() && local.loaded && view.level.levelIndex == local.levelIndex &&
-            (hasTeammates(view) || local.missionComplete)) {
-            hud(view, local);
+        buttonFont_ = assets.button;
+        const bool playing = view.connected() && view.matchJoined && view.lobby.inMatch &&
+            local.loaded && !local.loading && local.levelIndex == view.level.levelIndex;
+        chatEligible_ = playing;
+        if (openMultiplayerRequested_.exchange(false)) {
+            setScreen(view.connected() ? OverlayScreen::Lobby : OverlayScreen::MultiplayerHub);
         }
-        if (visible) menu(view, local);
+        auto screen = screen_.load();
+        if (view.epoch != uiEpoch_) {
+            uiEpoch_ = view.epoch;
+            wasInMatch_ = wasMatchJoined_ = wasConnected_ = false;
+            profilePending_ = false;
+        }
+        if (view.connected() && view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].occupied) {
+            if (screen == OverlayScreen::ServerBrowser) screen = OverlayScreen::Lobby;
+            if (wasInMatch_ && !view.lobby.inMatch) {
+                screen = OverlayScreen::Lobby;
+                forceStart_ = false;
+            } else if (view.matchJoined && view.lobby.inMatch && !wasMatchJoined_ && wasConnected_ &&
+                       screen == OverlayScreen::Lobby) {
+                screen = OverlayScreen::None;
+            }
+            wasConnected_ = true;
+            wasInMatch_ = view.lobby.inMatch;
+            wasMatchJoined_ = view.matchJoined;
+        } else if (wasConnected_) {
+            if (screen == OverlayScreen::Lobby) screen = OverlayScreen::ServerBrowser;
+            wasConnected_ = wasInMatch_ = wasMatchJoined_ = false;
+        }
+        if (screen != screen_.load()) setScreen(screen);
+        if (!playing && !forceChat_) closeChat();
+        if (screen != OverlayScreen::None && chatOpen_.load()) closeChat();
+        fallbackHovered_ = false;
+        showMenuFallback_ = screen == OverlayScreen::None && !chatOpen_.load() &&
+            !nativeMultiplayerAvailable_.load() && inMainMenu(local);
+        if (screen == OverlayScreen::QuickMenu) {
+            menu(view, local, assets);
+        } else if (screen != OverlayScreen::None) {
+            fullScreen(screen, view, local, assets);
+        } else {
+            if (playing && (hasTeammates(view) || local.missionComplete)) hud(view, local);
+            if (playing || forceChat_) cornerChat(view);
+            if (showMenuFallback_) menuFallback();
+        }
+        captureMouse_ = fallbackHovered_;
+        wasChatOpen_ = chatOpen_.load();
+    }
+
+    static ImVec2 fallbackPosition(ImVec2 size) { return {size.x - 206, size.y - 63}; }
+
+    void menuFallback() {
+        const auto* viewport = ImGui::GetMainViewport();
+        const auto p = fallbackPosition(viewport->Size);
+        ImGui::SetNextWindowPos({viewport->Pos.x + p.x, viewport->Pos.y + p.y});
+        ImGui::SetNextWindowSize({185, 42});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+        const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground;
+        if (ImGui::Begin("##entrada multijugador", nullptr, flags)) {
+            if (ImGui::Button("MULTIJUGADOR LAN", {185, 42})) openMultiplayer();
+            fallbackHovered_ = ImGui::IsItemHovered();
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
 
     static HWND findGameWindow(HWND exclude) {
@@ -662,7 +867,7 @@ private:
     static LRESULT CALLBACK companionWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, w, l)) return TRUE;
         if (msg == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
-            if (auto* self = active_.load(std::memory_order_acquire); self && self->visible_.load()) {
+            if (auto* self = active_.load(std::memory_order_acquire); self && self->menuVisible()) {
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 return TRUE;
             }
@@ -752,6 +957,12 @@ private:
             return;
         }
 
+        std::unique_lock graphicsLock(renderMutex_);
+        if (nativePresentSeen_.load()) {
+            DestroyWindow(overlayHwnd);
+            UnregisterClassW(wc.lpszClassName, wc.hInstance);
+            return;
+        }
         ImGuiContext* imCtx = ImGui::CreateContext();
         ImGui::SetCurrentContext(imCtx);
         auto& io = ImGui::GetIO();
@@ -761,11 +972,19 @@ private:
         ImGui_ImplWin32_Init(overlayHwnd);
         ImGui_ImplDX11_Init(dev.Get(), ctx.Get());
 
+        GameAssets assets;
+        assets.load(configPath_.parent_path(), dev.Get());
+        graphicsLock.unlock();
         bool lastInteractive = false;
-        bool lastKeyDown = false;
+        bool lastFocus = false;
+        bool lastKeyDown = false, lastScreenshot = false;
         Logger::instance().write(LogLevel::info, "Vulkan companion overlay ready (press F9 or Insert to toggle menu)");
 
         while (rendering_.load(std::memory_order_acquire) && !nativePresentSeen_.load(std::memory_order_acquire)) {
+            std::unique_lock lock(renderMutex_);
+            if (nativePresentSeen_.load()) break;
+            ImGui::SetCurrentContext(imCtx);
+            pollControlFile();
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
@@ -783,27 +1002,39 @@ private:
             const bool keyDown = gameFocused &&
                 ((GetAsyncKeyState(VK_F9) & 0x8000) != 0 || (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0);
             if (keyDown && !lastKeyDown) {
-                visible_.store(!visible_.load());
+                toggleQuickMenu();
             }
             lastKeyDown = keyDown;
 
-            const bool show = visible_.load();
-            if (show != lastInteractive) {
-                SetWindowLongPtrW(overlayHwnd, GWL_EXSTYLE, show ? exInteractive : exClickThrough);
+            const bool screenshot = gameFocused && (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+            if (screenshot && !lastScreenshot) f11Capture_ = true;
+            lastScreenshot = screenshot;
+            const bool show = menuVisible();
+            const bool focus = show || chatOpen_.load();
+            POINT mouse{};
+            GetCursorPos(&mouse);
+            const auto corner = fallbackPosition({static_cast<float>(width), static_cast<float>(height)});
+            const bool overFallback = showMenuFallback_ && gameFocused && mouse.x >= tl.x + corner.x &&
+                mouse.y >= tl.y + corner.y && mouse.x < tl.x + corner.x + 185 && mouse.y < tl.y + corner.y + 42;
+            const bool interactive = show || overFallback;
+            if (interactive != lastInteractive || focus != lastFocus) {
+                auto style = (interactive ? exInteractive : exClickThrough) & ~WS_EX_NOACTIVATE;
+                if (!focus) style |= WS_EX_NOACTIVATE;
+                SetWindowLongPtrW(overlayHwnd, GWL_EXSTYLE, style);
                 SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (show ? 0 : SWP_NOACTIVATE));
-                if (show) {
-                    ClipCursor(nullptr);
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+                if (focus && !lastFocus) {
+                    if (show) ClipCursor(nullptr);
                     SetForegroundWindow(overlayHwnd);
                     SetFocus(overlayHwnd);
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                } else if (IsWindow(gameHwnd)) {
+                } else if (!focus && lastFocus && IsWindow(gameHwnd)) {
                     SetForegroundWindow(gameHwnd);
                 }
-                lastInteractive = show;
+                lastInteractive = interactive;
+                lastFocus = focus;
             }
 
-            if (IsIconic(gameHwnd) || !IsWindowVisible(gameHwnd) || (!gameFocused && !show)) {
+            if (IsIconic(gameHwnd) || !IsWindowVisible(gameHwnd) || (!gameFocused && !focus)) {
                 ShowWindow(overlayHwnd, SW_HIDE);
                 std::this_thread::sleep_for(std::chrono::milliseconds(32));
                 continue;
@@ -831,13 +1062,11 @@ private:
                 }
             }
 
-            ImGui::SetCurrentContext(imCtx);
-            pollControlFile();
             ImGui::GetIO().MouseDrawCursor = show;
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
-            drawUiFrame(show);
+            drawUiFrame(assets);
             ImGui::Render();
 
             const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -849,16 +1078,24 @@ private:
             inCompanionPresent_ = true;
             sc->Present(1, 0);
             inCompanionPresent_ = false;
-            if (!pendingCapturePath_.empty()) {
+            if (f11Capture_.exchange(false)) {
+                char fname[64];
+                std::snprintf(fname, sizeof(fname), "df_coop_shot_%03u.bmp", ++captureCounter_);
+                captureBackbuffer(sc.Get(), dev.Get(), ctx.Get(), configPath_.parent_path() / fname);
+            }
+            if (!pendingCapturePath_.empty() && --captureFrames_ == 0) {
                 const auto targetPath = std::exchange(pendingCapturePath_, {});
                 captureBackbuffer(sc.Get(), dev.Get(), ctx.Get(), targetPath);
             }
         }
 
+        graphicsLock.lock();
+        const auto previousContext = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(imCtx);
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext(imCtx);
+        if (previousContext != imCtx) ImGui::SetCurrentContext(previousContext);
         rtv.Reset();
         sc.Reset();
         ctx.Reset();
@@ -893,7 +1130,7 @@ private:
 
         ImGui::SetCurrentContext(imgui_);
         pollControlFile();
-        const auto visible = visible_.load();
+        const auto visible = menuVisible();
         ImGui::GetIO().MouseDrawCursor = visible;
         for (const auto& event : messages_.drain()) {
             if (event.window == desc.OutputWindow) {
@@ -903,10 +1140,7 @@ private:
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        drawUiFrame(visible);
-        auto& io = ImGui::GetIO();
-        captureMouse_ = visible && io.WantCaptureMouse;
-        captureKeyboard_ = visible && io.WantCaptureKeyboard;
+        drawUiFrame(nativeAssets_);
         ImGui::Render();
 
         const auto* drawData = ImGui::GetDrawData();
@@ -925,7 +1159,7 @@ private:
             std::snprintf(fname, sizeof(fname), "df_coop_shot_%03u.bmp", ++captureCounter_);
             captureBackbuffer(chain, device_.Get(), context_.Get(), configPath_.parent_path() / fname);
         }
-        if (!pendingCapturePath_.empty()) {
+        if (!pendingCapturePath_.empty() && --captureFrames_ == 0) {
             const auto targetPath = std::exchange(pendingCapturePath_, {});
             captureBackbuffer(chain, device_.Get(), context_.Get(), targetPath);
         }
@@ -948,108 +1182,62 @@ private:
         const bool hosting = view.mode == net::SessionMode::hosting;
         ImGui::BeginDisabled(view.connected() || view.mode == net::SessionMode::joining ||
                              view.mode == net::SessionMode::closing);
-        ImGui::InputText("Player name", name_, sizeof(name_));
-        ImGui::InputInt("Game port", &hostPort_);
+        ImGui::InputText("Nombre", name_, sizeof(name_));
+        ImGui::InputInt("Puerto", &hostPort_);
         int maxPlayers = config_.rules.maxPlayers;
-        if (ImGui::SliderInt("Max players", &maxPlayers, 2, static_cast<int>(net::kMaxPlayers))) {
+        if (ImGui::SliderInt("Máx. jugadores", &maxPlayers, 2, static_cast<int>(net::kMaxPlayers))) {
             config_.rules.maxPlayers = static_cast<std::uint8_t>(maxPlayers);
         }
         int sprite = config_.identity.sprite;
-        if (ImGui::Combo("Sprite", &sprite, net::kSprites.data(), static_cast<int>(net::kSprites.size()))) {
+        if (ImGui::Combo("Personaje", &sprite, kCharacters.data(), static_cast<int>(kCharacters.size()))) {
             config_.identity.sprite = static_cast<std::uint8_t>(sprite);
         }
-        ImGui::ColorEdit3("Color tint", &tint_.x, ImGuiColorEditFlags_NoInputs);
-        ImGui::SeparatorText("Lobby rules");
-        ImGui::Checkbox("Friendly fire", &config_.rules.friendlyFire);
-        ImGui::Checkbox("Doom respawn", &config_.rules.doomRespawn);
-        ImGui::Checkbox("Weapon stay", &config_.rules.weaponStay);
-        ImGui::Checkbox("Shared keys", &config_.rules.sharedKeys);
+        ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs);
+        ImGui::SeparatorText("Ajustes de sala");
+        ImGui::Checkbox("Fuego amigo", &config_.rules.friendlyFire);
+        ImGui::Checkbox("Respawn estilo Doom", &config_.rules.doomRespawn);
+        ImGui::Checkbox("Conservar armas", &config_.rules.weaponStay);
+        ImGui::Checkbox("Llaves compartidas", &config_.rules.sharedKeys);
         int delay = config_.rules.respawnDelaySec;
-        if (ImGui::SliderInt("Respawn delay", &delay, 0, 60, "%d sec")) {
+        if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d sec")) {
             config_.rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
         }
-        if (!hosting && ImGui::Button("Host LAN")) {
-            readProfile();
-            config_.port = static_cast<std::uint16_t>(std::clamp(hostPort_, 1, 65535));
-            if (session_.host(config_.port, config_.identity, config_.rules, local.levelIndex,
-                              local.loaded ? local.difficulty : 1)) {
-                session_.startWorker();
-                saved();
-            }
-        }
+        if (!hosting && ImGui::Button("Hospedar partida")) hostLobby(local);
         ImGui::EndDisabled();
-        if (hosting && ImGui::Button("Stop hosting")) session_.disconnect("Host stopped the lobby");
+        if (hosting && ImGui::Button("Cerrar sala")) session_.disconnect("Host stopped the lobby");
     }
 
     void join(net::Endpoint endpoint, std::string address) {
         readProfile();
         config_.lastIp = std::move(address);
         config_.port = endpoint.port;
+        connectError_.clear();
         if (session_.join(endpoint, config_.identity)) {
+            setScreen(OverlayScreen::ServerBrowser);
             session_.startWorker();
             saved();
         }
     }
 
-    void joinTab(const net::SessionView& view) {
-        const bool busy = view.connected() || view.mode == net::SessionMode::joining ||
-                          view.mode == net::SessionMode::closing;
-        ImGui::BeginDisabled(busy);
-        ImGui::InputText("Player name", name_, sizeof(name_));
-        ImGui::SeparatorText("Discovered LAN games");
-        if (ImGui::BeginTable("lan", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            for (const auto* label : {"Host", "Level", "Players", "Ping", ""}) ImGui::TableSetupColumn(label);
-            ImGui::TableHeadersRow();
-            for (const auto& game : view.games) {
-                const auto label = net::toString(game.endpoint);
-                ImGui::PushID(label.c_str());
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(game.info.serverName.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(game.info.levelName.c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%u/%u", unsigned(game.info.playerCount), unsigned(game.info.maxPlayers));
-                ImGui::TableNextColumn(); ImGui::Text("%u ms", unsigned(game.pingMs));
-                ImGui::TableNextColumn();
-                if (ImGui::SmallButton("Join")) join(game.endpoint, label.substr(0, label.find(':')));
-                ImGui::PopID();
-            }
-            ImGui::EndTable();
-        }
-        if (view.games.empty()) ImGui::TextDisabled("Searching for LAN hosts");
-        ImGui::SeparatorText("Direct connect");
-        ImGui::InputText("IP address", address_, sizeof(address_));
-        ImGui::InputInt("Port", &joinPort_);
-        if (ImGui::Button("Connect")) {
-            IN_ADDR ip{};
-            if (InetPtonA(AF_INET, address_, &ip) == 1) {
-                connectError_.clear();
-                join({ntohl(ip.s_addr), static_cast<std::uint16_t>(std::clamp(joinPort_, 1, 65535))}, address_);
-            } else {
-                connectError_ = "Enter a valid IPv4 address";
-            }
-        }
-        if (!connectError_.empty()) ImGui::TextColored(kAmber, "%s", connectError_.c_str());
-        ImGui::EndDisabled();
-    }
-
     void sessionTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
         const bool host = view.mode == net::SessionMode::hosting;
         if (!view.connected()) {
-            ImGui::TextDisabled("Join or host a lobby to see the roster and chat.");
+            ImGui::TextDisabled("Hospeda una sala o únete a una para ver jugadores y chat.");
             return;
         }
-        ImGui::TextColored(kAmber, "Mission %u: %s", unsigned(view.level.levelIndex) + 1, view.level.levelName.c_str());
+        ImGui::TextColored(kAmber, "Misión %u · %s", unsigned(view.level.levelIndex) + 1, kMissions[view.level.levelIndex]);
         if (local.loaded && local.missionComplete) {
             ImGui::SameLine();
-            ImGui::TextColored(kCyan, "[OBJECTIVES COMPLETE]");
+            ImGui::TextColored(kCyan, "OBJETIVOS COMPLETADOS");
         }
         if (host) {
             if (selectedMap_ < 0 || selectedMap_ >= static_cast<int>(net::kLevelNames.size())) {
                 selectedMap_ = static_cast<int>(view.level.levelIndex);
             }
             ImGui::SetNextItemWidth(220.0f);
-            ImGui::Combo("##map-select", &selectedMap_, net::kLevelNames.data(), static_cast<int>(net::kLevelNames.size()));
+            ImGui::Combo("##map-select", &selectedMap_, kMissions.data(), static_cast<int>(kMissions.size()));
             ImGui::SameLine();
-            if (ImGui::SmallButton("Change Map")) {
+            if (ImGui::SmallButton("Cambiar mapa")) {
                 session_.changeLevel(static_cast<std::uint8_t>(selectedMap_), view.level.difficulty);
             }
             ImGui::SameLine();
@@ -1059,7 +1247,7 @@ private:
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.36f, 0.08f, 1.0f});
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.72f, 0.48f, 0.11f, 1.0f});
             }
-            if (ImGui::SmallButton("Next Mission >>") && hasNext) {
+            if (ImGui::SmallButton("Siguiente misión >>") && hasNext) {
                 const auto nextIdx = static_cast<std::uint8_t>(view.level.levelIndex + 1);
                 selectedMap_ = nextIdx;
                 session_.changeLevel(nextIdx, view.level.difficulty);
@@ -1067,13 +1255,13 @@ private:
             if (local.loaded && local.missionComplete) ImGui::PopStyleColor(2);
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::SmallButton("Sync Level")) session_.changeLevel(view.level.levelIndex, view.level.difficulty);
+            if (ImGui::SmallButton("Sincronizar misión")) session_.changeLevel(view.level.levelIndex, view.level.difficulty);
         } else {
             ImGui::SameLine();
-            if (ImGui::SmallButton("Leave")) session_.disconnect();
+            if (ImGui::SmallButton("Salir de la sala")) session_.disconnect();
         }
         if (ImGui::BeginTable("roster", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            for (const auto* label : {"ID", "Name", "Sprite", "HP / Shield", "Ping", "Status", "Ready", ""}) {
+            for (const auto* label : {"ID", "Nombre", "Personaje", "Vida / escudo", "Ping", "Estado", "Cargado", ""}) {
                 ImGui::TableSetupColumn(label);
             }
             ImGui::TableHeadersRow();
@@ -1083,19 +1271,19 @@ private:
                 ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<unsigned>(id));
                 ImGui::TableNextColumn();
                 if (!slot.occupied) {
-                    ImGui::TextDisabled("Open");
+                    ImGui::TextDisabled("Libre");
                     continue;
                 }
                 ImGui::TextColored(color(slot.identity.color), "%s", slot.identity.name.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(net::kSprites[slot.identity.sprite]);
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(kCharacters[slot.identity.sprite]);
                 ImGui::TableNextColumn(); ImGui::Text("%u / %u", unsigned(slot.health), unsigned(slot.shields));
                 ImGui::TableNextColumn(); ImGui::Text("%u ms", unsigned(slot.pingMs));
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.alive ? "Alive" : "Dead");
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.ready ? "Yes" : "No");
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.alive ? "Vivo" : "Muerto");
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.ready ? "Sí" : "No");
                 ImGui::TableNextColumn();
                 if (host && id != 0) {
                     ImGui::PushID(static_cast<int>(id));
-                    if (ImGui::SmallButton("Kick")) session_.kick(static_cast<std::uint8_t>(id));
+                    if (ImGui::SmallButton("Expulsar")) session_.kick(static_cast<std::uint8_t>(id));
                     ImGui::PopID();
                 }
             }
@@ -1111,15 +1299,543 @@ private:
             if (atBottom) ImGui::SetScrollHereY(1);
         }
         ImGui::EndChild();
-        if (ImGui::InputText("Message", chat_, sizeof(chat_), ImGuiInputTextFlags_EnterReturnsTrue) &&
+        if (ImGui::InputText("Mensaje", chat_, sizeof(chat_), ImGuiInputTextFlags_EnterReturnsTrue) &&
             chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
             chat_[0] = 0;
             ImGui::SetKeyboardFocusHere(-1);
         }
     }
 
+
+    void groupTitle(const char* label) {
+        ImGui::TextColored(kAmber, "%s", label);
+        const auto min = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(min, {min.x + ImGui::GetContentRegionAvail().x, min.y},
+                                           IM_COL32(164, 125, 68, 105));
+        ImGui::Dummy({0, 3});
+    }
+
+    bool primary(const char* label, ImVec2 size = {0, 39}) {
+        ImGui::PushStyleColor(ImGuiCol_Button, {0.44f, 0.30f, 0.12f, 1});
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.57f, 0.39f, 0.15f, 1});
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.33f, 0.23f, 0.09f, 1});
+        if (buttonFont_) ImGui::PushFont(buttonFont_);
+        const bool pressed = ImGui::Button(label, size);
+        if (buttonFont_) ImGui::PopFont();
+        ImGui::PopStyleColor(3);
+        return pressed;
+    }
+
+    void openBrowser() {
+        const auto view = session_.view();
+        if (view.connected()) {
+            setScreen(OverlayScreen::Lobby);
+            return;
+        }
+        if (view.mode != net::SessionMode::browsing && view.mode != net::SessionMode::joining &&
+            session_.discover()) session_.startWorker();
+        setScreen(OverlayScreen::ServerBrowser);
+    }
+
+    bool hostLobby(const game::LocalPlayerSnapshot& local) {
+        readProfile();
+        config_.port = static_cast<std::uint16_t>(std::clamp(hostPort_, 1, 65535));
+        const auto level = local.loaded ? local.levelIndex : std::uint8_t{0};
+        const auto difficulty = local.loaded ? local.difficulty : std::uint8_t{1};
+        if (!session_.host(config_.port, config_.identity, config_.rules, level, difficulty)) return false;
+        session_.startWorker();
+        saved();
+        forceStart_ = false;
+        setScreen(OverlayScreen::Lobby);
+        return true;
+    }
+
+    void hub(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
+        const auto area = ImGui::GetContentRegionAvail();
+        const float width = std::min(area.x, 560.0f);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (area.x - width) * 0.5f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, area.y * 0.30f - 76.0f));
+        const auto pos = ImGui::GetCursorScreenPos();
+        if (assets.panel.view) ImGui::GetWindowDrawList()->AddImage(textureId(assets.panel), pos,
+            {pos.x + width, pos.y + 256}, {0, 0}, {1, 1}, IM_COL32(145, 153, 170, 210));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.034f, 0.051f, 0.068f, assets.panel.view ? 0.85f : 1.0f});
+        if (ImGui::BeginChild("hub controls", {width, 256}, ImGuiChildFlags_Borders)) {
+            ImGui::Spacing();
+            if (view.connected()) {
+                if (primary("ABRIR SALA", {-1, 51})) setScreen(OverlayScreen::Lobby);
+            } else {
+                if (primary("HOSPEDAR PARTIDA", {-1, 51})) hostLobby(local);
+                if (ImGui::Button("UNIRSE A PARTIDA", {-1, 51})) openBrowser();
+            }
+            if (ImGui::Button("VOLVER AL MENÚ", {-1, 51})) setScreen(OverlayScreen::None);
+            if (!view.status.empty() && view.mode == net::SessionMode::idle) {
+                ImGui::PushTextWrapPos();
+                ImGui::TextColored(kAmber, "%s", view.status.c_str());
+                ImGui::PopTextWrapPos();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    void browser(const net::SessionView& view, const GameAssets& assets) {
+        groupTitle("EXPLORADOR LAN");
+        const auto avail = ImGui::GetContentRegionAvail();
+        ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
+        if (ImGui::BeginTable("Salas LAN", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+            ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_ScrollY, {0, std::max(115.0f, avail.y - 190.0f)})) {
+            ImGui::TableSetupColumn("Sala / Host", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+            ImGui::TableSetupColumn("Misión", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+            ImGui::TableSetupColumn("Jugadores", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+            ImGui::TableSetupColumn("Estado", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+            ImGui::TableSetupColumn("##join", ImGuiTableColumnFlags_WidthFixed, 165);
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            for (const auto& game : view.games) {
+                const auto endpoint = net::toString(game.endpoint);
+                ImGui::PushID(endpoint.c_str());
+                ImGui::TableNextRow(0, 36);
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(game.info.serverName.c_str());
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
+                ImGui::TableNextColumn(); ImGui::Text("%u/%u", unsigned(game.info.playerCount), unsigned(game.info.maxPlayers));
+                ImGui::TableNextColumn();
+                ImGui::TextColored(game.info.inMatch ? kAmber : kGreen, "%s",
+                    game.info.inMatch ? "EN PARTIDA" : "EN SALA");
+                ImGui::TableNextColumn();
+                if (assets.mono) ImGui::PushFont(assets.mono);
+                ImGui::Text("%u ms", unsigned(game.pingMs));
+                if (assets.mono) ImGui::PopFont();
+                ImGui::TableNextColumn();
+                ImGui::BeginDisabled(game.info.playerCount >= game.info.maxPlayers);
+                if (ImGui::Button(game.info.inMatch ? "ENTRAR EN PARTIDA" : "UNIRSE")) {
+                    join(game.endpoint, endpoint.substr(0, endpoint.find(':')));
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            if (view.games.empty()) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("Buscando salas en la red local…");
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        groupTitle("CONEXIÓN DIRECTA POR IP");
+        ImGui::SetNextItemWidth(200);
+        if (assets.mono) ImGui::PushFont(assets.mono);
+        ImGui::InputText("IPv4", address_, sizeof(address_));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130);
+        ImGui::InputInt("Puerto", &joinPort_, 0);
+        if (assets.mono) ImGui::PopFont();
+        ImGui::SameLine();
+        if (primary("CONECTAR", {0, ImGui::GetFrameHeight()})) connectDirect();
+        ImGui::EndDisabled();
+        if (!connectError_.empty()) ImGui::TextColored(kAmber, "%s", connectError_.c_str());
+        if (view.mode == net::SessionMode::joining || !view.status.empty()) {
+            ImGui::TextDisabled("%s", view.mode == net::SessionMode::joining ? "Conectando…" : view.status.c_str());
+        }
+        ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
+        if (ImGui::Button("ACTUALIZAR", {140, 38}) && session_.discover()) session_.startWorker();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("VOLVER", {120, 38})) {
+            if (view.mode == net::SessionMode::joining) session_.stop();
+            setScreen(OverlayScreen::MultiplayerHub);
+        }
+    }
+
+    void connectDirect() {
+        IN_ADDR ip{};
+        if (InetPtonA(AF_INET, address_, &ip) != 1 || joinPort_ < 1 || joinPort_ > 65535) {
+            connectError_ = "Introduce una dirección IPv4 y un puerto válido (1–65535).";
+            return;
+        }
+        connectError_.clear();
+        join({ntohl(ip.s_addr), static_cast<std::uint16_t>(joinPort_)}, address_);
+    }
+
+    void lobbyRoster(const net::SessionView& view, const GameAssets& assets, bool host) {
+        groupTitle("JUGADORES");
+        const auto rowHeight = std::clamp(ImGui::GetContentRegionAvail().y / 8 - ImGui::GetStyle().ItemSpacing.y,
+                                          50.0f, 68.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 5});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6, 3});
+        for (std::size_t id = 0; id < view.lobby.slots.size(); ++id) {
+            const auto& slot = view.lobby.slots[id];
+            ImGui::PushID(static_cast<int>(id));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.095f, 0.12f, 0.15f, 0.95f});
+            if (ImGui::BeginChild("jugador", {0, rowHeight}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
+                if (assets.mono) ImGui::PushFont(assets.mono);
+                ImGui::TextDisabled("%02u", unsigned(id + 1));
+                if (assets.mono) ImGui::PopFont();
+                ImGui::SameLine();
+                if (slot.occupied) {
+                    const auto tint = color(slot.identity.color);
+                    const auto p = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddCircleFilled({p.x + 5, p.y + 8}, 4,
+                        ImGui::ColorConvertFloat4ToU32(tint));
+                    ImGui::Dummy({10, 0});
+                    ImGui::SameLine();
+                    const auto* badge = id == net::kHostId ? "HOST" : slot.lobbyReady ? "LISTO" : "ESPERANDO";
+                    const float badgeWidth = ImGui::CalcTextSize(badge).x;
+                    const float nameWidth = std::max(28.0f, ImGui::GetContentRegionAvail().x - badgeWidth - 8);
+                    const auto textPos = ImGui::GetCursorScreenPos();
+                    const auto textHeight = ImGui::GetTextLineHeight();
+                    auto& draw = *ImGui::GetWindowDrawList();
+                    draw.PushClipRect(textPos, {textPos.x + nameWidth, textPos.y + textHeight}, true);
+                    draw.AddText(textPos, ImGui::ColorConvertFloat4ToU32(tint), slot.identity.name.c_str());
+                    draw.PopClipRect();
+                    ImGui::Dummy({nameWidth, textHeight});
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", slot.identity.name.c_str());
+                    ImGui::SameLine();
+                    ImGui::TextColored(id == net::kHostId ? kAmber : slot.lobbyReady ? kGreen :
+                        ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", badge);
+                    ImGui::TextDisabled("%s", kCharacters[slot.identity.sprite]);
+                    ImGui::SameLine();
+                    if (assets.mono) ImGui::PushFont(assets.mono);
+                    ImGui::TextDisabled("%u ms", unsigned(slot.pingMs));
+                    if (assets.mono) ImGui::PopFont();
+                    if (host && id != net::kHostId) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Expulsar")) session_.kick(static_cast<std::uint8_t>(id), "Expulsado por el anfitrión");
+                    }
+                } else {
+                    ImGui::TextDisabled("Libre");
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+        ImGui::PopStyleVar(2);
+    }
+
+    void characterPreview(GameAssets& assets) {
+        const auto p = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        const float height = std::clamp(ImGui::GetContentRegionAvail().y - 184.0f, 115.0f, 300.0f);
+        const ImVec2 end{p.x + width, p.y + height};
+        auto& draw = *ImGui::GetWindowDrawList();
+        draw.AddRectFilled(p, end, IM_COL32(6, 15, 23, 255), 3);
+        draw.PushClipRect(p, end, true);
+        constexpr auto grid = IM_COL32(66, 177, 197, 34);
+        const ImVec2 center{p.x + width * 0.5f, p.y + height * 0.48f};
+        for (float x = center.x - 20; x > p.x; x -= 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
+        for (float x = center.x; x < end.x; x += 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
+        for (float y = p.y + 10; y < end.y; y += 20) draw.AddLine({p.x, y}, {end.x, y}, grid);
+        draw.AddEllipse({center.x, end.y - height * 0.13f}, {width * 0.26f, height * 0.067f},
+                        IM_COL32(69, 195, 220, 96));
+        if (const auto* frame = assets.character(config_.identity.sprite, previewPose_, previewDirection_,
+                                                  ImGui::GetTime() - previewStarted_)) {
+            const float resolution = frame->pointSampled ? 1.0f : 2.0f;
+            const float w = frame->texture.width / resolution;
+            const float h = frame->texture.height / resolution;
+            const float canvasW = static_cast<float>(frame->canvasRight - frame->canvasLeft);
+            const float canvasH = static_cast<float>(frame->canvasBottom - frame->canvasTop);
+            const float scale = std::min(height * 0.80f / canvasH, width * 0.80f / canvasW);
+            const ImVec2 min{center.x + (frame->offsetX - frame->canvasLeft - canvasW * 0.5f) * scale,
+                end.y - height * 0.13f + (frame->offsetY - frame->canvasBottom) * scale};
+            const ImVec4 tint{0.29f + tint_.x * 0.71f, 0.29f + tint_.y * 0.71f, 0.29f + tint_.z * 0.71f, 1};
+            assets.drawCharacter(draw, *frame, min, {min.x + w * scale, min.y + h * scale},
+                                 ImGui::ColorConvertFloat4ToU32(tint));
+        } else {
+            draw.AddText({p.x + 14, center.y}, IM_COL32(180, 193, 205, 255), "Vista previa no disponible");
+        }
+        draw.PopClipRect();
+        draw.AddRect(p, end, IM_COL32(96, 142, 153, 155), 3);
+        ImGui::Dummy({width, height});
+    }
+
+    void lobbyProfile(const net::SessionView& view, GameAssets& assets) {
+        groupTitle("PERSONAJE");
+        characterPreview(assets);
+        if (ImGui::SmallButton("< Rotar")) previewDirection_ = (previewDirection_ + 7) % 8;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Rotar >")) previewDirection_ = (previewDirection_ + 1) % 8;
+        ImGui::SameLine();
+        constexpr std::array poses{"Quieto", "Caminar", "Disparar"};
+        auto pose = static_cast<int>(previewPose_);
+        ImGui::SetNextItemWidth(112);
+        if (ImGui::Combo("##postura", &pose, poses.data(), static_cast<int>(poses.size()))) {
+            previewPose_ = static_cast<unsigned>(pose);
+            previewStarted_ = ImGui::GetTime();
+        }
+        ImGui::BeginDisabled(view.lobby.inMatch);
+        ImGui::SetNextItemWidth(-64);
+        bool changed = ImGui::InputText("Nombre", name_, sizeof(name_));
+        const auto sprite = config_.identity.sprite;
+        if (ImGui::SmallButton("<##personaje")) {
+            config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacters.size() - 1) % kCharacters.size());
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(kCharacters[config_.identity.sprite]);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(">##personaje")) {
+            config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacters.size());
+        }
+        changed |= sprite != config_.identity.sprite;
+        struct Preset { const char* name; net::Color rgb; };
+        constexpr std::array<Preset, 8> presets{{
+            {"Azul Rebelde", {70, 145, 242}}, {"Ámbar Jedi", {246, 184, 82}},
+            {"Verde Endor", {107, 200, 104}}, {"Rojo Sith", {232, 69, 75}},
+            {"Púrpura Mace", {181, 108, 225}}, {"Cian Hoth", {79, 212, 226}},
+            {"Naranja Piloto", {240, 129, 59}}, {"Blanco Storm", {239, 242, 247}}
+        }};
+        const float swatch = std::clamp((ImGui::GetContentRegionAvail().x - 7 * ImGui::GetStyle().ItemSpacing.x) / 8,
+                                        13.0f, 28.0f);
+        for (std::size_t i = 0; i < presets.size(); ++i) {
+            if (i) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::ColorButton("##tono", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 22})) {
+                tint_ = color(presets[i].rgb);
+                changed = true;
+            }
+            ImGui::SetItemTooltip("%s", presets[i].name);
+            ImGui::PopID();
+        }
+        changed |= ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs);
+        ImGui::EndDisabled();
+        if (changed) profilePending_ = true;
+        const auto now = net::monotonicMilliseconds();
+        if (profilePending_ && now >= nextProfileAt_ && !view.lobby.inMatch && name_[0] && net::validUtf8(name_)) {
+            readProfile();
+            if (session_.updateProfile(config_.identity)) {
+                profilePending_ = false;
+                nextProfileAt_ = now + 55;
+                saved();
+            }
+        }
+    }
+
+    void lobbyChat(const net::SessionView& view) {
+        if (ImGui::BeginChild("chat history", {0, -ImGui::GetFrameHeightWithSpacing()}, ImGuiChildFlags_Borders)) {
+            const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 3;
+            for (const auto& line : view.chat) chatLine(line);
+            if (atBottom) ImGui::SetScrollHereY(1);
+        }
+        ImGui::EndChild();
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputTextWithHint("##mensaje", "Escribe un mensaje · Enter para enviar", chat_, sizeof(chat_),
+                                   ImGuiInputTextFlags_EnterReturnsTrue) &&
+            chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
+            chat_[0] = 0;
+            ImGui::SetKeyboardFocusHere(-1);
+        }
+    }
+
+    void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
+        groupTitle("MISIÓN");
+        auto mission = static_cast<int>(view.lobby.levelIndex);
+        auto difficulty = static_cast<int>(view.lobby.difficulty);
+        auto rules = view.lobby.rules;
+        ImGui::BeginDisabled(!host || view.lobby.inMatch);
+        ImGui::SetNextItemWidth(-1);
+        bool changed = ImGui::Combo("##misión", &mission, kMissions.data(), static_cast<int>(kMissions.size()));
+        const auto& icon = assets.difficulty[difficulty];
+        if (icon.view) {
+            ImGui::Image(textureId(icon), {34, 34 * float(icon.height) / float(icon.width)});
+            ImGui::SameLine();
+        }
+        ImGui::SetNextItemWidth(-1);
+        changed |= ImGui::Combo("##dificultad", &difficulty, kDifficulty.data(), static_cast<int>(kDifficulty.size()));
+        ImGui::EndDisabled();
+        if (ImGui::Button("AJUSTES DE SALA", {-1, 34}) || std::exchange(openSettingsPopup_, false)) {
+            ImGui::OpenPopup("Ajustes de sala");
+        }
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+        ImGui::SetNextWindowSize({410, 0}, ImGuiCond_Appearing);
+        if (ImGui::BeginPopup("Ajustes de sala")) {
+            if (assets.dialog.view) {
+                const auto p = ImGui::GetCursorScreenPos();
+                ImGui::GetWindowDrawList()->AddImage(textureId(assets.dialog), p, {p.x + 380, p.y + 220},
+                    {0, 0}, {1, 1}, IM_COL32(105, 117, 135, 125));
+            }
+            groupTitle("AJUSTES DE SALA");
+            ImGui::BeginDisabled(!host || view.lobby.inMatch);
+            int seats = rules.maxPlayers;
+            const auto minimum = std::max(2, count);
+            if (ImGui::SliderInt("Máx. jugadores", &seats, minimum, 8, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                rules.maxPlayers = static_cast<std::uint8_t>(seats);
+                changed = true;
+            }
+            changed |= ImGui::Checkbox("Fuego amigo", &rules.friendlyFire);
+            changed |= ImGui::Checkbox("Respawn estilo Doom", &rules.doomRespawn);
+            int delay = rules.respawnDelaySec;
+            if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d s", ImGuiSliderFlags_AlwaysClamp)) {
+                rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
+                changed = true;
+            }
+            changed |= ImGui::Checkbox("Conservar armas al recogerlas", &rules.weaponStay);
+            changed |= ImGui::Checkbox("Llaves compartidas", &rules.sharedKeys);
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Puerto de la sala %u", unsigned(view.gamePort));
+            if (host) {
+                ImGui::SetNextItemWidth(120);
+                if (ImGui::InputInt("Puerto para la próxima sala", &hostPort_, 0)) {
+                    hostPort_ = std::clamp(hostPort_, 1, 65535);
+                    config_.port = static_cast<std::uint16_t>(hostPort_);
+                    saved();
+                }
+            }
+            if (ImGui::Button("CERRAR")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if (changed && host && !view.lobby.inMatch) {
+            session_.updateLobbyConfig(rules, static_cast<std::uint8_t>(mission), static_cast<std::uint8_t>(difficulty));
+            if (config_.rules != rules) {
+                config_.rules = rules;
+                saved();
+            }
+        }
+        groupTitle("CHAT DE SALA");
+        lobbyChat(view);
+    }
+
+    void lobby(const net::SessionView& view, GameAssets& assets) {
+        if (!view.connected() || view.localId >= net::kMaxPlayers) {
+            ImGui::TextDisabled("%s", view.mode == net::SessionMode::joining ? "Conectando…" : "Sala no disponible");
+            if (ImGui::Button("VOLVER")) setScreen(OverlayScreen::MultiplayerHub);
+            return;
+        }
+        const bool host = view.mode == net::SessionMode::hosting;
+        const int count = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
+            [](const net::Slot& slot) { return slot.occupied; }));
+        const auto& ownSlot = view.lobby.slots[view.localId];
+        const float buttonsHeight = view.lobby.inMatch ? 99.0f : 71.0f;
+        const auto avail = ImGui::GetContentRegionAvail();
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float width = (avail.x - 2 * gap) / 3.0f;
+        const float height = std::max(140.0f, avail.y - buttonsHeight);
+        if (ImGui::BeginChild("Jugadores", {width, height}, ImGuiChildFlags_Borders)) lobbyRoster(view, assets, host);
+        ImGui::EndChild();
+        ImGui::SameLine();
+        if (ImGui::BeginChild("Perfil", {width, height}, ImGuiChildFlags_Borders)) lobbyProfile(view, assets);
+        ImGui::EndChild();
+        ImGui::SameLine();
+        if (ImGui::BeginChild("Misión y chat", {0, height}, ImGuiChildFlags_Borders)) lobbyMission(view, assets, host, count);
+        ImGui::EndChild();
+        ImGui::Spacing();
+        if (view.lobby.inMatch) {
+            ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s", kMissions[view.lobby.levelIndex]);
+            if (primary(view.matchJoined ? "CONTINUAR PARTIDA" : "UNIRSE A LA PARTIDA", {245, 43})) {
+                if (view.matchJoined) setScreen(OverlayScreen::None);
+                else session_.joinMatch();
+            }
+            ImGui::SameLine();
+        } else if (host) {
+            const auto ready = 1 + std::count_if(view.lobby.slots.begin() + 1, view.lobby.slots.end(),
+                [](const net::Slot& slot) { return slot.occupied && slot.lobbyReady; });
+            ImGui::TextColored(ready == count ? kGreen : kAmber, "Listos: %d / %d", static_cast<int>(ready), count);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(ready == count);
+            ImGui::Checkbox("Forzar inicio", &forceStart_);
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(ready != count && !forceStart_);
+            if (primary("EMPEZAR PARTIDA", {232, 43})) session_.startMatch(forceStart_);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        } else {
+            if (primary(ownSlot.lobbyReady ? "CANCELAR LISTO" : "¡ESTOY LISTO!", {207, 43})) {
+                session_.setLobbyReady(!ownSlot.lobbyReady);
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button(host ? "CERRAR SALA" : "SALIR DE LA SALA", {174, 43})) {
+            session_.disconnect(host ? "El anfitrión cerró la sala" : "Salió de la sala");
+            setScreen(host ? OverlayScreen::MultiplayerHub : OverlayScreen::ServerBrowser);
+        }
+    }
+
+    void fullScreen(OverlayScreen screen, const net::SessionView& view, const game::LocalPlayerSnapshot& local,
+                    GameAssets& assets) {
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(viewport->Pos);
+        ImGui::SetNextWindowSize(viewport->Size);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {26, 19});
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.023f, 0.033f, 0.048f, 1});
+        if (ImGui::Begin("##Multijugador", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings)) {
+            const auto p = viewport->Pos;
+            const auto size = viewport->Size;
+            auto& draw = *ImGui::GetWindowDrawList();
+            if (assets.title.view) {
+                const auto& image = assets.title;
+                const float cover = std::max(size.x / float(image.width), size.y / float(image.height));
+                const ImVec2 uv{size.x / (cover * float(image.width)), size.y / (cover * float(image.height))};
+                draw.AddImage(textureId(image), p, {p.x + size.x, p.y + size.y},
+                    {(1 - uv.x) * 0.5f, (1 - uv.y) * 0.5f}, {(1 + uv.x) * 0.5f, (1 + uv.y) * 0.5f},
+                    IM_COL32(255, 255, 255, screen == OverlayScreen::MultiplayerHub ? 92 : 56));
+            }
+            const auto titleEnd = ImVec2{p.x + size.x, p.y + 92};
+            draw.AddRectFilled(p, titleEnd, IM_COL32(8, 14, 23, 235));
+            draw.AddLine({p.x, titleEnd.y}, titleEnd, IM_COL32(190, 140, 57, 175), 2);
+            if (assets.heading) ImGui::PushFont(assets.heading);
+            ImGui::TextColored(kAmber, "STAR WARS: DARK FORCES — MULTIJUGADOR LAN");
+            if (assets.heading) ImGui::PopFont();
+            const auto* title = screen == OverlayScreen::Lobby ? "Sala multijugador" :
+                screen == OverlayScreen::ServerBrowser ? "Unirse a partida" : "Multijugador";
+            ImGui::TextColored(kCyan, "%s", title);
+            ImGui::SetCursorPosY(std::max(111.0f, ImGui::GetCursorPosY()));
+            if (screen == OverlayScreen::MultiplayerHub) hub(view, local, assets);
+            else if (screen == OverlayScreen::ServerBrowser) browser(view, assets);
+            else lobby(view, assets);
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+    }
+
+    static void chatLine(const net::SessionChatLine& line) {
+        ImGui::TextColored(color(line.color), "%s:", line.name.c_str());
+        ImGui::SameLine(0, 5);
+        ImGui::TextWrapped("%s", line.text.c_str());
+    }
+
+    void cornerChat(const net::SessionView& view) {
+        const auto now = net::monotonicMilliseconds();
+        const bool typing = chatOpen_.load();
+        const auto age = view.chat.empty() ? std::uint64_t{10000} : now - std::min(now, view.chat.back().receivedAt);
+        const float fade = typing ? 1.0f : 1.0f - std::clamp((float(age) - 8500.0f) / 1500.0f, 0.0f, 1.0f);
+        if (fade <= 0) return;
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos({viewport->WorkPos.x + 18, viewport->WorkPos.y + viewport->WorkSize.y - 196},
+                               ImGuiCond_Always, {0, 1});
+        ImGui::SetNextWindowSize({std::min(570.0f, viewport->WorkSize.x * 0.58f), 0});
+        ImGui::SetNextWindowBgAlpha(0.76f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
+        const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_AlwaysAutoResize | (typing ? ImGuiWindowFlags_None :
+                ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+        if (ImGui::Begin("##chat en partida", nullptr, flags)) {
+            const auto skip = view.chat.size() > 6 ? view.chat.size() - 6 : 0;
+            for (std::size_t i = skip; i < view.chat.size(); ++i) chatLine(view.chat[i]);
+            if (typing) {
+                if (!wasChatOpen_) {
+                    ImGui::SetWindowFocus();
+                    ImGui::SetKeyboardFocusHere();
+                }
+                const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
+                ImGui::SetNextItemWidth(-1);
+                const bool submit = ImGui::InputTextWithHint("##chat", "Chat · Enter enviar / Esc cancelar",
+                    chatInput_, sizeof(chatInput_), ImGuiInputTextFlags_EnterReturnsTrue);
+                if (submit && chatInput_[0] && net::validUtf8(chatInput_) && view.connected()) {
+                    session_.send(net::ChatMessage{view.localId, chatInput_});
+                }
+                if (submit || cancel) {
+                    closeChat();
+                    forceChat_ = false;
+                }
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
+    }
+
     void debugTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
-        ImGui::SeparatorText("Engine bindings");
+        ImGui::SeparatorText("Enlaces del motor");
         for (const auto& hook : engine_.hookStatus()) {
             ImGui::TextColored(hook.resolved ? kCyan : kAmber, "%s", hook.name.c_str());
             ImGui::SameLine();
@@ -1130,9 +1846,9 @@ private:
             ImGui::Text("Level %u   Sector %d   (%.2f, %.2f, %.2f)", unsigned(local.levelIndex),
                         local.player.sectorId, p.x / 65536.0, p.y / 65536.0, p.z / 65536.0);
         } else {
-            ImGui::TextDisabled("Local player unavailable");
+            ImGui::TextDisabled("Jugador local no disponible");
         }
-        ImGui::SeparatorText("Network");
+        ImGui::SeparatorText("Red");
         const auto now = net::monotonicMilliseconds();
         if (view.epoch != trafficEpoch_ || view.traffic.sent < lastTraffic_.sent) {
             trafficAt_ = 0;
@@ -1165,25 +1881,31 @@ private:
         ImGui::EndChild();
     }
 
-    void menu(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
+    void menu(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
         ImGui::SetNextWindowSize({714, 527}, ImGuiCond_FirstUseEver);
         bool show = true;
-        if (ImGui::Begin("Dark Forces Co-op", &show)) {
+        if (ImGui::Begin("Multijugador · Menú rápido", &show)) {
             if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.status.c_str());
+            const bool host = view.mode == net::SessionMode::hosting;
+            if (view.connected()) {
+                if (host && view.lobby.inMatch && ImGui::Button("VOLVER TODOS A LA SALA")) session_.returnToLobby();
+                if (host && view.lobby.inMatch) ImGui::SameLine();
+                if (ImGui::Button("ABRIR SALA")) setScreen(OverlayScreen::Lobby);
+            } else if (ImGui::Button("MULTIJUGADOR LAN")) setScreen(OverlayScreen::MultiplayerHub);
             if (ImGui::BeginTabBar("coop")) {
                 auto tabFlag = [&](int idx) -> ImGuiTabItemFlags {
                     return requestedTab_ == idx ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
                 };
-                if (ImGui::BeginTabItem("Host", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Join LAN", nullptr, tabFlag(1))) { joinTab(view); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Session & Chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
-                if (ImGui::BeginTabItem("Debug", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Ajustes", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Red LAN", nullptr, tabFlag(1))) { browser(view, assets); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Jugadores y chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Debug / Hooks", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
                 requestedTab_ = -1;
                 ImGui::EndTabBar();
             }
         }
         ImGui::End();
-        if (!show) visible_ = false;
+        if (!show) setScreen(previousScreen_.exchange(OverlayScreen::None));
     }
 
     void hud(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
@@ -1196,7 +1918,7 @@ private:
             ImGuiWindowFlags_NoNav;
         if (ImGui::Begin("##coop-hud", nullptr, flags)) {
             if (local.missionComplete) {
-                ImGui::TextColored(kAmber, "MISSION COMPLETE - F9: Next Mission");
+                ImGui::TextColored(kAmber, "MISIÓN COMPLETADA · F9: Siguiente misión");
                 ImGui::Separator();
             }
             for (std::size_t id = 0; id < net::kMaxPlayers; ++id) {
@@ -1209,7 +1931,7 @@ private:
                 ImGui::SameLine();
                 ImGui::Text("%s", slot.identity.name.c_str());
                 ImGui::SameLine(145);
-                ImGui::TextDisabled("%s", !slot.ready ? "Loading" : slot.alive ? "Alive" : "Dead");
+                ImGui::TextDisabled("%s", !slot.ready ? "Cargando" : slot.alive ? "Vivo" : "Muerto");
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAmber);
                 ImGui::ProgressBar(std::min(slot.health / 100.0f, 1.0f), {88, 4}, "");
                 ImGui::PopStyleColor();
@@ -1233,6 +1955,7 @@ private:
     static inline SdlGetRelativeMouseState realSdlGetRelMouse_{};
     static inline SdlGetMouseState realSdlGetMouse_{};
     std::vector<void*> sdlHooked_;
+    std::array<SdlKeyboardEvent, 512> sdlPressedKeys_{};
     void* sdlGrabWindow_{};
     std::atomic<int> sdlWantRelative_{0}, sdlWantGrab_{0}, sdlWantCursor_{1};
     bool sdlLastVisible_{false};
@@ -1251,11 +1974,24 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11RenderTargetView> target_;
     ImGuiContext* imgui_{};
-    std::atomic_bool rendering_{}, visible_{}, captureMouse_{}, captureKeyboard_{}, nativePresentSeen_{}, f11Capture_{};
+    GameAssets nativeAssets_;
+    ImFont* buttonFont_{};
+    std::atomic<OverlayScreen> screen_{OverlayScreen::None}, previousScreen_{OverlayScreen::None};
+    std::atomic_bool rendering_{}, captureMouse_{}, nativePresentSeen_{}, f11Capture_{};
+    std::atomic_bool chatOpen_{}, chatEligible_{}, ignoreChatTriggerChar_{};
+    std::atomic_bool openMultiplayerRequested_{}, nativeMultiplayerAvailable_{};
+    bool wasChatOpen_{}, forceChat_{}, wasInMatch_{}, wasMatchJoined_{}, wasConnected_{}, fallbackHovered_{}, showMenuFallback_{}, forceStart_{};
+    bool profilePending_{};
+    std::uint64_t nextProfileAt_{};
+    std::uint64_t uiEpoch_{};
+    unsigned previewDirection_{}, previewPose_{};
+    double previewStarted_{};
+    char chatInput_[net::kMaxChat + 1]{};
     std::thread companionThread_;
     std::filesystem::path controlPath_, pendingCapturePath_;
-    unsigned captureCounter_{};
+    unsigned captureCounter_{}, captureFrames_{};
     int requestedTab_{-1}, selectedMap_{-1};
+    bool openSettingsPopup_{};
     bool installed_{}, platformReady_{}, rendererReady_{};
     VtableTargets targets_;
     unsigned resizeCount_{};
@@ -1274,5 +2010,7 @@ Overlay::Overlay(net::CoopSession& session, game::CoopManager& manager, const ga
 
 Overlay::~Overlay() = default;
 bool Overlay::install() { return impl_->install(); }
+void Overlay::openMultiplayer() { impl_->openMultiplayer(); }
+void Overlay::setNativeMultiplayerAvailable(bool available) { impl_->setNativeMultiplayerAvailable(available); }
 void Overlay::shutdown() { impl_->shutdown(); }
 } // namespace df::ui

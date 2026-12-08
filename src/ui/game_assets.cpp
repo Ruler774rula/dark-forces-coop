@@ -1,0 +1,410 @@
+#include "ui/game_assets.h"
+
+#include "common/logger.h"
+
+#if __has_include("sdk/wxx_decoder.h")
+#include "sdk/wxx_decoder.h"
+#define DF_HAS_WXX_DECODER
+#endif
+
+#include <imgui.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 4096
+#include <stb_image.h>
+
+#include <algorithm>
+#include <bit>
+#include <fstream>
+#include <map>
+#include <span>
+
+namespace df::ui {
+namespace {
+using Bytes = std::vector<std::uint8_t>;
+using Data = std::span<const std::uint8_t>;
+using Microsoft::WRL::ComPtr;
+constexpr std::size_t kEntryLimit = 32 * 1024 * 1024;
+constexpr ImWchar kGlyphs[]{0x20, 0xff, 0x2013, 0x2026, 0};
+
+bool fits(Data bytes, std::size_t offset, std::size_t length) {
+    return offset <= bytes.size() && length <= bytes.size() - offset;
+}
+
+std::uint32_t little(Data bytes, std::size_t offset, unsigned count = 4) {
+    if (!fits(bytes, offset, count)) return 0;
+    std::uint32_t value{};
+    for (unsigned i = 0; i < count; ++i) value |= std::uint32_t(bytes[offset + i]) << (8 * i);
+    return value;
+}
+
+// Reads only the directory and requested entries, even for large GOBs.
+class ArchiveFile {
+public:
+    explicit ArchiveFile(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::ate) {
+        if (file_) size_ = static_cast<std::uint64_t>(file_.tellg());
+    }
+
+    [[nodiscard]] std::uint64_t size() const { return size_; }
+
+    Bytes read(std::uint64_t offset, std::size_t length) {
+        if (offset > size_ || length > size_ - offset || length > kEntryLimit) return {};
+        Bytes bytes(length);
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(offset));
+        if (!file_.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length))) return {};
+        return bytes;
+    }
+
+private:
+    std::ifstream file_;
+    std::uint64_t size_{};
+};
+
+std::uint32_t crc32(Data bytes) {
+    static constexpr auto table = [] {
+        std::array<std::uint32_t, 256> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            auto crc = static_cast<std::uint32_t>(i);
+            for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320u : 0);
+            values[i] = crc;
+        }
+        return values;
+    }();
+    std::uint32_t crc = 0xffffffffu;
+    for (const auto byte : bytes) crc = table[(crc ^ byte) & 0xff] ^ (crc >> 8);
+    return ~crc;
+}
+
+class StoredZip {
+public:
+    explicit StoredZip(const std::filesystem::path& path) : file_(path) {
+        const auto size = file_.size();
+        const auto tailSize = static_cast<std::size_t>(std::min<std::uint64_t>(size, 22 + 65535));
+        const auto tail = file_.read(size - tailSize, tailSize);
+        if (tail.size() < 22) return;
+        std::size_t end = tail.size() - 22;
+        for (;;) {
+            if (little(tail, end) == 0x06054b50 && end + 22 + little(tail, end + 20, 2) == tail.size()) break;
+            if (end == 0) return;
+            --end;
+        }
+        const auto entries = little(tail, end + 10, 2);
+        const auto offset = little(tail, end + 16);
+        const auto length = little(tail, end + 12);
+        if (little(tail, end + 4) != 0 || little(tail, end + 8, 2) != entries ||
+            std::uint64_t(offset) + length > size - tailSize + end) return;
+        directoryOffset_ = offset;
+        const auto directory = file_.read(offset, length);
+        std::size_t at{};
+        for (std::uint32_t i = 0; i < entries; ++i) {
+            if (!fits(directory, at, 46) || little(directory, at) != 0x02014b50) {
+                entries_.clear();
+                return;
+            }
+            const auto nameLen = little(directory, at + 28, 2);
+            const auto advance = 46 + nameLen + little(directory, at + 30, 2) + little(directory, at + 32, 2);
+            if (!fits(directory, at, advance)) {
+                entries_.clear();
+                return;
+            }
+            const auto packed = little(directory, at + 20);
+            if (!(little(directory, at + 8, 2) & 1) && little(directory, at + 10, 2) == 0 &&
+                packed == little(directory, at + 24) && packed <= kEntryLimit &&
+                little(directory, at + 34, 2) == 0) {
+                std::string name(reinterpret_cast<const char*>(directory.data() + at + 46), nameLen);
+                entries_.emplace(std::move(name), Entry{little(directory, at + 42), packed, little(directory, at + 16)});
+            }
+            at += advance;
+        }
+    }
+
+    Bytes get(std::string_view name) {
+        const auto found = entries_.find(name);
+        if (found == entries_.end()) return {};
+        const auto [offset, length, crc] = found->second;
+        const auto header = file_.read(offset, 30);
+        if (header.size() != 30 || little(header, 0) != 0x04034b50 ||
+            (little(header, 6, 2) & 1) || little(header, 8, 2) != 0) return {};
+        const auto nameLength = little(header, 26, 2);
+        const auto nameBytes = file_.read(std::uint64_t(offset) + 30, nameLength);
+        if (nameBytes.size() != name.size() || !std::equal(nameBytes.begin(), nameBytes.end(), name.begin())) return {};
+        const auto dataOffset = std::uint64_t(offset) + 30 + nameLength + little(header, 28, 2);
+        if (dataOffset + length > directoryOffset_) return {};
+        auto bytes = file_.read(dataOffset, length);
+        if (bytes.size() != length || crc32(bytes) != crc) return {};
+        return bytes;
+    }
+
+private:
+    struct Entry { std::uint32_t offset{}, size{}, crc{}; };
+    ArchiveFile file_;
+    std::uint32_t directoryOffset_{};
+    std::map<std::string, Entry, std::less<>> entries_;
+};
+
+class Gob {
+public:
+    explicit Gob(const std::filesystem::path& path) : file_(path) {
+        const auto header = file_.read(0, 8);
+        if (little(header, 0) != 0x0a424f47) return;
+        const auto index = little(header, 4);
+        const auto count = little(file_.read(index, 4), 0);
+        if (count > 65536) return;
+        const auto directory = file_.read(std::uint64_t(index) + 4, std::size_t(count) * 21);
+        for (std::size_t at = 0; fits(directory, at, 21); at += 21) {
+            const auto name = reinterpret_cast<const char*>(directory.data() + at + 8);
+            std::string key(name, std::find(name, name + 13, '\0'));
+            for (auto& ch : key) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            entries_.emplace(std::move(key), Entry{little(directory, at), little(directory, at + 4)});
+        }
+    }
+
+    Bytes get(std::string_view name) {
+        const auto found = entries_.find(name);
+        return found == entries_.end() ? Bytes{} : file_.read(found->second.offset, found->second.size);
+    }
+
+private:
+    struct Entry { std::uint32_t offset{}, size{}; };
+    ArchiveFile file_;
+    std::map<std::string, Entry, std::less<>> entries_;
+};
+
+GameTexture makeTexture(ID3D11Device* device, const std::uint8_t* rgba, unsigned width, unsigned height) {
+    if (!rgba || !width || !height) return {};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data{rgba, 4 * width, 0};
+    ComPtr<ID3D11Texture2D> texture;
+    GameTexture result;
+    if (SUCCEEDED(device->CreateTexture2D(&desc, &data, texture.GetAddressOf())) &&
+        SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, result.view.GetAddressOf()))) {
+        result.width = static_cast<int>(width);
+        result.height = static_cast<int>(height);
+    }
+    return result;
+}
+
+GameTexture png(StoredZip& zip, ID3D11Device* device, std::string_view name) {
+    const auto bytes = zip.get(name);
+    if (bytes.empty()) return {};
+    int w{}, h{};
+    auto* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
+    auto result = makeTexture(device, rgba, static_cast<unsigned>(w), static_cast<unsigned>(h));
+    stbi_image_free(rgba);
+    return result;
+}
+
+ImFont* font(StoredZip& zip, std::string_view name, float pixels) {
+    auto bytes = zip.get(name);
+    if (bytes.empty()) return nullptr;
+    auto* copy = IM_ALLOC(bytes.size());
+    std::copy(bytes.begin(), bytes.end(), static_cast<std::uint8_t*>(copy));
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(copy, static_cast<int>(bytes.size()), pixels, nullptr, kGlyphs);
+}
+
+// WAX cells store indexed pixels in columns. Compressed columns use literal
+// runs and transparent skips. Their offsets are relative to the cell header.
+GameTexture waxCell(ID3D11Device* device, Data wax, std::size_t cell, Data palette) {
+    if (!cell || !fits(wax, cell, 24)) return {};
+    const auto w = little(wax, cell);
+    const auto h = little(wax, cell + 4);
+    const auto compressed = little(wax, cell + 8);
+    const auto length = little(wax, cell + 12);
+    if (!w || !h || w > 512 || h > 512 || compressed > 1) return {};
+    if (compressed && (length < 24 + 4 * w || !fits(wax, cell, length))) return {};
+    if (!compressed && !fits(wax, cell + 24, std::size_t(w) * h)) return {};
+    const auto bytes = wax.subspan(cell, compressed ? length : 24 + w * h);
+    Bytes rgba(std::size_t(w) * h * 4);
+    auto pixel = [&](unsigned x, unsigned y, std::uint8_t index) {
+        if (!index) return;
+        auto* out = rgba.data() + ((h - 1 - y) * w + x) * 4;
+        for (unsigned channel = 0; channel < 3; ++channel) {
+            const auto value = palette[index * 3u + channel];
+            out[channel] = static_cast<std::uint8_t>((value << 2) | (value >> 4));
+        }
+        out[3] = 255;
+    };
+    for (unsigned x = 0; x < w; ++x) {
+        if (!compressed) {
+            for (unsigned y = 0; y < h; ++y) pixel(x, y, bytes[24 + x * h + y]);
+            continue;
+        }
+        std::size_t pos = little(bytes, 24 + 4 * x);
+        if (pos < 24 + 4 * w) return {};
+        unsigned y{};
+        while (y < h) {
+            if (!fits(bytes, pos, 1)) return {};
+            const unsigned run = bytes[pos++];
+            const unsigned count = run & 0x7f;
+            if (!count || count > h - y) return {};
+            if (run & 0x80) {
+                y += count;
+                continue;
+            }
+            if (!fits(bytes, pos, count)) return {};
+            for (unsigned i = 0; i < count; ++i) pixel(x, y++, bytes[pos++]);
+        }
+    }
+    return makeTexture(device, rgba.data(), w, h);
+}
+} // namespace
+
+void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* device) {
+    StoredZip zip(directory / L"DarkEX.kpf");
+    body = font(zip, "fonts/LibreFranklin-Medium.ttf", 17);
+    if (!body) {
+        ImFontConfig fallback;
+        fallback.SizePixels = 17;
+        body = ImGui::GetIO().Fonts->AddFontDefault(&fallback);
+    }
+    heading = font(zip, "fonts/Inter-Bold.otf", 29);
+    button = font(zip, "fonts/Inter-Bold.otf", 17);
+    mono = font(zip, "fonts/RobotoMono-Bold.ttf", 16);
+    ImGui::GetIO().FontDefault = body;
+    title = png(zip, device, "gfx/TitleScreen.png");
+    panel = png(zip, device, "gfx/menu/main_window.png");
+    dialog = png(zip, device, "gfx/menu/yesno/panel_dialog.png");
+    cursor = png(zip, device, "gfx/jedi-cursor.png");
+    constexpr std::array paths{"gfx/menu/MISS_EASY.png", "gfx/menu/MISS_MED.png", "gfx/menu/MISS_HARD.png"};
+    for (unsigned i = 0; i < paths.size(); ++i) difficulty[i] = png(zip, device, paths[i]);
+
+    D3D11_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxAnisotropy = 1;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    device->CreateSamplerState(&sampler, pointSampler_.GetAddressOf());
+    device->GetImmediateContext(context_.GetAddressOf());
+    loadCharacterSprites(directory, device);
+}
+
+void GameAssets::loadCharacterSprites(const std::filesystem::path& directory, ID3D11Device* device) {
+    Gob source(directory / L"sprites.gob");
+    Gob levels(directory / L"dark.gob");
+    const auto palette = levels.get("SECBASE.PAL");
+    const bool classicAvailable = palette.size() == 768 && *std::max_element(palette.begin(), palette.end()) <= 63;
+#ifdef DF_HAS_WXX_DECODER
+    Gob enhanced(directory / L"enhanced.gob");
+#endif
+    constexpr std::array<unsigned, 3> actions{5, 0, 1};
+    unsigned classicLoaded{}, hdLoaded{};
+    for (unsigned sprite = 0; sprite < net::kSprites.size(); ++sprite) {
+        const auto wax = source.get(net::kSprites[sprite]);
+        if (little(wax, 0) != 0x11000 || !fits(wax, 32, 32 * 4)) continue;
+        struct CellTexture { GameTexture texture; bool classic{true}; };
+        std::map<std::size_t, CellTexture> cells;
+#ifdef DF_HAS_WXX_DECODER
+        const std::string_view spriteName = net::kSprites[sprite];
+        const auto wxx = enhanced.get(std::string(spriteName.substr(0, spriteName.size() - 3)) + "WXX");
+        const auto cellOrder = wxx.empty() ? std::vector<std::size_t>{} : sdk::wxx_detail::cellOrder(wax);
+#endif
+        bool hd{};
+        int left{}, top{}, right{}, bottom{};
+        for (unsigned pose = 0; pose < actions.size(); ++pose) {
+            auto action = little(wax, 32 + actions[pose] * 4);
+            if (!action) action = little(wax, 32);
+            if (!action || !fits(wax, action, 156)) continue;
+            const auto fps = std::clamp(little(wax, action + 8), 1u, 24u);
+            for (unsigned direction = 0; direction < 8; ++direction) {
+                const auto angle = direction * 4;
+                const auto sequence = little(wax, action + 28 + angle * 4);
+                if (!sequence || !fits(wax, sequence, 144)) continue;
+                auto& animation = sprites_[sprite][pose][direction];
+                animation.fps = fps;
+                for (unsigned i = 0; i < 32; ++i) {
+                    const auto frame = little(wax, sequence + 16 + i * 4);
+                    if (!frame || !fits(wax, frame, 32)) break;
+                    const auto cell = little(wax, frame + 12);
+                    const int x = std::bit_cast<std::int32_t>(little(wax, frame));
+                    const int y = std::bit_cast<std::int32_t>(little(wax, frame + 4));
+                    if (x < -1024 || x > 1024 || y < -1024 || y > 1024) continue;
+                    auto [entry, fresh] = cells.try_emplace(cell);
+                    auto& image = entry->second;
+                    if (fresh) {
+#ifdef DF_HAS_WXX_DECODER
+                        const auto found = std::find(cellOrder.begin(), cellOrder.end(), cell);
+                        if (found != cellOrder.end()) {
+                            const auto index = static_cast<std::size_t>(found - cellOrder.begin());
+                            const auto decoded = sdk::wxx_detail::decodeHdCell(wxx, wax, cell, index);
+                            if (!decoded.rgba.empty()) {
+                                image.texture = makeTexture(device, decoded.rgba.data(), decoded.width, decoded.height);
+                                image.classic = !image.texture.view;
+                            }
+                        }
+#endif
+                        if (!image.texture.view && classicAvailable) image.texture = waxCell(device, wax, cell, palette);
+                    }
+                    if (!image.texture.view) continue;
+                    const int factor = image.classic ? 1 : 2;
+                    left = std::min(left, x);
+                    top = std::min(top, y);
+                    right = std::max(right, x + image.texture.width / factor);
+                    bottom = std::max(bottom, y + image.texture.height / factor);
+                    hd |= !image.classic;
+                    CharacterFrame output;
+                    output.texture = image.texture;
+                    output.offsetX = x;
+                    output.offsetY = y;
+                    output.flipped = little(wax, frame + 8) != 0;
+                    output.pointSampled = image.classic;
+                    animation.frames.push_back(std::move(output));
+                }
+            }
+        }
+        for (auto& pose : sprites_[sprite]) {
+            for (auto& direction : pose) {
+                for (auto& frame : direction.frames) {
+                    frame.canvasLeft = left;
+                    frame.canvasTop = top;
+                    frame.canvasRight = right;
+                    frame.canvasBottom = bottom;
+                }
+            }
+        }
+        if (character(sprite, 0, 0, 0)) {
+            if (hd) ++hdLoaded;
+            else ++classicLoaded;
+        }
+    }
+    Logger::instance().write(LogLevel::info, "Character previews loaded: " + std::to_string(hdLoaded) +
+        " HD, " + std::to_string(classicLoaded) + " classic");
+}
+
+const CharacterFrame* GameAssets::character(unsigned sprite, unsigned pose, unsigned direction, double seconds) const {
+    if (sprite >= sprites_.size() || pose >= 3 || direction >= 8) return nullptr;
+    const auto& animations = sprites_[sprite][pose];
+    for (unsigned angle = 0; angle < 8; ++angle) {
+        const auto& animation = animations[(direction + angle) % 8];
+        if (!animation.frames.empty()) {
+            const auto frame = static_cast<std::size_t>(std::max(0.0, seconds) * animation.fps);
+            return &animation.frames[frame % animation.frames.size()];
+        }
+    }
+    return pose == 0 ? nullptr : character(sprite, 0, direction, seconds);
+}
+
+void GameAssets::drawCharacter(ImDrawList& draw, const CharacterFrame& frame, ImVec2 min, ImVec2 max,
+                               std::uint32_t tint) {
+    const bool point = frame.pointSampled && pointSampler_;
+    if (point) {
+        draw.AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
+            const auto* assets = static_cast<const GameAssets*>(cmd->UserCallbackData);
+            auto* sampler = assets->pointSampler_.Get();
+            assets->context_->PSSetSamplers(0, 1, &sampler);
+        }, this);
+    }
+    draw.AddImage(reinterpret_cast<ImTextureID>(frame.texture.view.Get()), min, max,
+                  {frame.flipped ? 1.0f : 0.0f, 0}, {frame.flipped ? 0.0f : 1.0f, 1}, tint);
+    if (point) draw.AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+}
+} // namespace df::ui

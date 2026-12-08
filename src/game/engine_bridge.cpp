@@ -1,5 +1,5 @@
-// Jedi Engine bridge. Behaviour was derived from static analysis (docs/engine-map.md
-// plus the decompilation); none of it has been verified in a running game yet.
+// Jedi Engine bridge. Behaviour was derived from static analysis (docs/engine-map.md,
+// docs/menu-and-assets-map.md and the decompilation).
 //
 // Threads: gameplay calls (anything that allocates, moves or messages engine objects)
 // run only inside the PlayerUpdateMovement detour, i.e. on the game thread in the
@@ -14,6 +14,7 @@
 
 #include "common/logger.h"
 #include "common/pattern_scanner.h"
+#include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
 
 #include <windows.h>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,6 +43,7 @@
 namespace df::game {
 namespace {
 namespace fn = sdk::fn;
+namespace menu = sdk::menu;
 using sdk::fixed16_16;
 using sdk::RSector;
 using sdk::RWall;
@@ -54,7 +57,11 @@ constexpr std::uint32_t kInputFire = (1u << sdk::InputBit::kFirePrimary) | (1u <
 constexpr std::uint32_t kInputRespawn = 0x840; // the bits PlayerTask checks while dead
 constexpr std::int32_t kProjectileTypes = 19, kEffectTypes = 18;
 constexpr std::uint32_t kExplosionPosRva = 0x55E6B8; // no AoB: exact build only
-constexpr std::uint32_t kSkipBriefingRva = 0x54C8D3; // DAT_14054c8d3: skips briefing when non-zero
+constexpr std::uint32_t kMenuOpenPanelRva = 0x177920; // exact build helper for opening panel [3]
+constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
+constexpr char kMenuItemName[] = "df_coop_mp";
+constexpr char kMenuItemLabel[] = "Multijugador";
+constexpr char kMenuItemHint[] = "Jugar campa\xC3\xB1" "a en cooperativo LAN (hasta 8 jugadores)"; // UTF-8
 // Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
 constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
 
@@ -101,6 +108,13 @@ struct Functions {
     fn::ActorHandleMessage_t actorHandleMessage{};
     fn::ActorDamageFunc_t actorDamageFunc{};
     fn::PlayerTask_t playerTask{};
+    // main menu: optional, see df_menu_offsets.h
+    menu::fn::MenuItemTemplateInit_t menuItemInit{};
+    menu::fn::MenuItemTemplateDestroy_t menuItemDestroy{};
+    menu::fn::KexStrAssign_t kexStrAssign{};
+    menu::fn::MenuPanelAddItem_t menuAddItem{};
+    menu::fn::MenuPanelRebuild_t menuRebuild{};
+    menu::fn::MenuCloseAll_t menuCloseAll{};
 };
 
 struct Globals {
@@ -123,7 +137,11 @@ struct Globals {
     std::int32_t *hudPriority{}, *hudDirty{};
     sdk::Allocator** elevators{};
     sdk::Vec3Fx* explosionPos{}; // may stay null on an unknown build
-    std::uint8_t* skipBriefing{}; // may stay null on an unknown build
+    // optional, see df_menu_offsets.h
+    std::byte** mainMenuPanel{};
+    void **menuCurrent{}, **menuNext{};
+    std::uint8_t *inTitle{}, *skipBriefing{}, *cutscenes{}, *pistol{}, *abortToMenu{};
+    std::int32_t* menuStartLevel{};
 };
 
 struct Enemy {
@@ -341,10 +359,8 @@ public:
         DF_DATA(hudDirty, g_hudTextDirty);
         DF_DATA(elevators, g_elevators);
 #undef DF_DATA
-        if (exactBuild_) {
-            g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
-            g_.skipBriefing = reinterpret_cast<std::uint8_t*>(base_ + kSkipBriefingRva);
-        }
+        if (exactBuild_) g_.explosionPos = reinterpret_cast<sdk::Vec3Fx*>(base_ + kExplosionPosRva);
+        resolveMenu(scanner); // optional: never affects `complete`
         status_.push_back({"Engine globals", failedGlobals == 0,
             std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
 
@@ -399,6 +415,8 @@ public:
     }
 
     void uninstallHooks() override {
+        restoreSkips();
+        setOpenMultiplayerCallback({});
         // Hooks are only disabled: a detour may still be returning through its trampoline.
         for (auto* address : installed_) MH_DisableHook(address);
         installed_.clear();
@@ -406,12 +424,33 @@ public:
 
     std::vector<HookStatus> hookStatus() const override { return status_; }
 
+    // ---- main menu ---------------------------------------------------------
+    void setOpenMultiplayerCallback(std::function<void()> callback) override {
+        std::scoped_lock lock(callbackMutex_);
+        openMultiplayer_ = std::move(callback);
+    }
+
+    bool returnToMainMenu() override {
+        if (installed_.empty() || loading_ || !g_.abortToMenu || *g_.gameMode != 1) return false;
+        restoreSkips();
+        closeMenus();
+        *g_.endMission = 1;
+        *g_.abortToMenu = 1;
+        Logger::instance().write(LogLevel::info, "Returning to the main menu");
+        return true;
+    }
+
+    void openMainMenu() override {
+        if (exactBuild_ && !installed_.empty()) openMainMenuPending_.store(true, std::memory_order_release);
+    }
+
     // ---- local state -------------------------------------------------------
     LocalPlayerSnapshot localPlayer() const override {
         LocalPlayerSnapshot s;
         s.loading = loading_;
         s.levelInstance = levelInstance_;
         if (installed_.empty()) return s;
+        s.inMainMenu = g_.inTitle && *g_.inTitle && *g_.gameMode != 1;
         s.levelIndex = static_cast<std::uint8_t>(std::clamp(*g_.levelIndex - 1, 0, int(net::kLevelNames.size()) - 1));
         if (const auto* agent = currentAgent()) s.difficulty = static_cast<std::uint8_t>(std::clamp<int>(agent->difficulty, 0, 2));
         if (!levelReady() || !player()->sector) return s;
@@ -441,26 +480,20 @@ public:
 
     bool loadLevel(std::uint8_t index, std::uint8_t difficulty) override {
         if (installed_.empty() || loading_ || index >= net::kLevelNames.size()) return false;
-        // Difficulty filters which objects the level loads, so set it first.
-        if (auto* agent = currentAgent()) agent->difficulty = static_cast<std::int8_t>(std::min<int>(difficulty, 2));
         const int number = index + 1;
+        const auto skill = static_cast<std::int8_t>(std::min<int>(difficulty, 2));
+        if (*g_.gameMode != 1) return launchFromMenu(number, skill);
+
         char text[96];
-        // Only a running mission can be redirected; from a menu the player has to start one.
-        if (*g_.gameMode != 1 || !player() || number > *g_.levelCount) {
-            std::snprintf(text, sizeof text, "Level warp to %d deferred: no mission running (mode %d)", number, *g_.gameMode);
-            if (lastDeferredWarp_ != number) Logger::instance().write(LogLevel::info, text);
-            lastDeferredWarp_ = number;
-            return false;
-        }
-        std::snprintf(text, sizeof text, "Level warp: %d -> %d, difficulty %u", *g_.levelIndex, number, unsigned(difficulty));
+        if (!player() || number > *g_.levelCount) return deferWarp(number);
+        // Difficulty filters which objects the level loads, so set it first.
+        if (auto* agent = currentAgent()) agent->difficulty = skill;
+        std::snprintf(text, sizeof text, "Level warp: %d -> %d, difficulty %d", *g_.levelIndex, number, int(skill));
         Logger::instance().write(LogLevel::info, text);
         lastDeferredWarp_ = 0;
-        if (g_.skipBriefing && !warpSkipActive_) {
-            savedSkipBriefing_ = *g_.skipBriefing;
-            *g_.skipBriefing = 1;
-            warpSkipActive_ = true;
-        }
         const bool naturalAdvance = g_.missionCompleted && *g_.missionCompleted != 0 && number == *g_.levelIndex + 1;
+        armSkips(!naturalAdvance);
+        closeMenus(); // an open pause menu would keep the mission from ending
         if (!naturalAdvance) {
             // Game thread loop (0xA2900) increments levelIndex by +1 when missionCompleted != 0,
             // so clear missionCompleted when selecting an explicit target mission.
@@ -955,6 +988,204 @@ private:
         if (levelReady() && deferred_.size() < 512) deferred_.push_back(std::move(action));
     }
 
+    // ---- menu and mission launch -------------------------------------------
+    void resolveMenu(const PatternScanner& scanner) {
+        // Strict: unlike the gameplay globals, a mismatch only costs one menu feature.
+        auto code = [&](auto& out, const sdk::Pattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            auto address = reinterpret_cast<std::uintptr_t>(match);
+            if (exactBuild_ && address != base_ + p.rva) address = 0;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            if (!address) Logger::instance().write(LogLevel::warning, std::string("Menu symbol missing: ") + p.name);
+            return address != 0;
+        };
+        auto data = [&](auto& out, const sdk::DataPattern& p) {
+            const auto* match = scanner.findUnique(p.ida);
+            std::uintptr_t address = match ? sdk::resolveData(match, p) : 0;
+            if (exactBuild_ && address != base_ + p.rva) address = 0;
+            out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
+            if (!address) Logger::instance().write(LogLevel::warning, std::string("Menu symbol missing: ") + p.name);
+            return address != 0;
+        };
+        bool button = data(f_.menuItemInit, menu::data::MenuItemTemplateInit);
+        button &= code(f_.menuItemDestroy, menu::pat::MenuItemTemplateDestroy);
+        button &= code(f_.kexStrAssign, menu::pat::KexStrAssign);
+        button &= code(f_.menuAddItem, menu::pat::MenuPanelAddItem);
+        button &= code(f_.menuRebuild, menu::pat::MenuPanelRebuild);
+        button &= data(g_.mainMenuPanel, menu::data::g_mainMenuPanel);
+
+        bool launch = code(f_.menuCloseAll, menu::pat::MenuCloseAll);
+        launch &= data(g_.menuCurrent, menu::data::g_menuCurrentPanel);
+        launch &= data(g_.menuNext, menu::data::g_menuNextPanel);
+        launch &= data(g_.inTitle, menu::data::g_inTitleScreen);
+        launch &= data(g_.menuStartLevel, menu::data::g_menuStartLevel);
+        launch &= data(g_.skipBriefing, menu::data::g_skipBriefing);
+        launch &= data(g_.cutscenes, menu::data::g_cutscenesEnabled);
+
+        data(g_.pistol, menu::data::g_pistolOwned);
+        data(g_.abortToMenu, menu::data::g_abortToMenu);
+
+        // The layouts are only known for the analysed build.
+        menuButtonReady_ = button && exactBuild_;
+        menuLaunchReady_ = launch && exactBuild_;
+        status_.push_back({"Main menu button", menuButtonReady_, menuButtonReady_ ? "Resolved" : "Disabled"});
+        status_.push_back({"Menu mission launch", menuLaunchReady_, menuLaunchReady_ ? "Resolved" : "Disabled"});
+    }
+
+    // KEX menu functions belong to the main thread.
+    void closeMenus() {
+        if (menuLaunchReady_ && mainThread_ == GetCurrentThreadId() && (*g_.menuCurrent || *g_.menuNext)) {
+            f_.menuCloseAll(true);
+        }
+    }
+
+    bool deferWarp(int number) {
+        if (lastDeferredWarp_ != number) {
+            char text[96];
+            std::snprintf(text, sizeof text, "Level %d deferred: not in a mission or the main menu (mode %d)",
+                          number, *g_.gameMode);
+            Logger::instance().write(LogLevel::info, text);
+        }
+        lastDeferredWarp_ = number;
+        return false;
+    }
+
+    // Does what the native menu does: the title loop on the game thread returns the chosen
+    // mission as soon as g_menuStartLevel is set, and the engine runs its normal sequence.
+    bool launchFromMenu(int number, std::int8_t skill) {
+        auto* agent = currentAgent();
+        if (!menuLaunchReady_ || mainThread_ != GetCurrentThreadId() || !*g_.inTitle || !agent ||
+            number > *g_.levelCount) {
+            return deferWarp(number);
+        }
+        // A second request before the game thread picked up the first one.
+        if (*g_.menuStartLevel > 0) return *g_.menuStartLevel == number;
+        if (!agent->name[0]) std::strcpy(agent->name, "Kyle Katarn"); // as the native start does
+        agent->difficulty = skill;
+        armSkips(true);
+        *g_.menuStartLevel = number;
+        closeMenus();
+        lastDeferredWarp_ = 0;
+        char text[96];
+        std::snprintf(text, sizeof text, "Starting mission %d from the menu, difficulty %d", number, int(skill));
+        Logger::instance().write(LogLevel::info, text);
+        return true;
+    }
+
+    // Both flags stay set only until the requested level has loaded.
+    void armSkips(bool startingKit) {
+        startingKit_ = startingKit;
+        if (skipsArmed_ || !g_.skipBriefing || !g_.cutscenes) return;
+        savedSkipBriefing_ = *g_.skipBriefing;
+        savedCutscenes_ = *g_.cutscenes;
+        *g_.skipBriefing = 1;
+        *g_.cutscenes = 0;
+        skipsArmed_ = true;
+    }
+    void restoreSkips() {
+        startingKit_ = false;
+        if (!skipsArmed_) return;
+        *g_.skipBriefing = savedSkipBriefing_;
+        *g_.cutscenes = savedCutscenes_;
+        skipsArmed_ = false;
+    }
+
+    // A pilot who never reached this mission has an empty saved inventory: give the
+    // new-pilot kit instead of bare fists.
+    void grantStartingKit() {
+        const auto index = static_cast<std::size_t>(*g_.levelIndex - 1);
+        if (!g_.pistol || index == kJabbasShip || *g_.pistol || g_.info->ownRifle || g_.info->ammoEnergy) return;
+        *g_.pistol = 1;
+        g_.info->ammoEnergy = 100;
+        pendingWeapon_ = static_cast<std::int32_t>(sdk::WeaponId::Pistol);
+        Logger::instance().write(LogLevel::info, "Empty pilot inventory: granted the starting pistol");
+    }
+
+    // Main thread. Adds the entry to the live panel, which also covers a DLL that loaded
+    // after the engine built its menus (they are built once, at startup).
+    void ensureMenuButton() {
+        if (!menuButtonReady_) return;
+        std::byte* panel = *g_.mainMenuPanel;
+        if (!panel) return;
+        const auto read = [panel](std::size_t offset) -> auto& {
+            return *reinterpret_cast<std::uint32_t*>(panel + offset);
+        };
+        const auto count = read(menu::kPanelCount);
+        auto*& entries = *reinterpret_cast<menu::PanelEntry**>(panel + menu::kPanelItems);
+        std::uint32_t start = count;
+        if (read(menu::kPanelId) == menu::kMainMenuPanelId && entries && count <= 32) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const char* name = entries[i].item
+                    ? *reinterpret_cast<const char* const*>(entries[i].item + menu::kItemNameData) : nullptr;
+                if (!name) continue;
+                if (std::strcmp(name, kMenuItemName) == 0) return; // already there
+                if (std::strcmp(name, "start") == 0) start = i;
+            }
+        }
+        if (start >= count) {
+            menuButtonReady_ = false;
+            Logger::instance().write(LogLevel::warning, "Unexpected main menu layout; no multiplayer entry");
+            return;
+        }
+
+        std::byte* item = buildMenuItem();
+        if (!item) {
+            menuButtonReady_ = false;
+            return;
+        }
+        f_.menuAddItem(panel, item); // appends and may reallocate the array
+        const std::uint32_t added = read(menu::kPanelCount) - 1, wanted = start + 1;
+        std::rotate(entries + wanted, entries + added, entries + added + 1);
+        if (read(menu::kPanelSelected) >= wanted) ++read(menu::kPanelSelected);
+        f_.menuRebuild(panel);
+        Logger::instance().write(LogLevel::info, "Added MULTIJUGADOR to the main menu");
+    }
+
+    std::byte* buildMenuItem() {
+        alignas(16) std::byte storage[menu::kTemplateSize]{};
+        f_.menuItemInit(storage);
+        const auto assign = [&](std::size_t offset, const char* text) {
+            f_.kexStrAssign(storage + offset, text, std::strlen(text));
+        };
+        assign(menu::kTemplateName, kMenuItemName);
+        assign(menu::kTemplateLabel, kMenuItemLabel);
+        assign(menu::kTemplateHint, kMenuItemHint);
+        const auto build = **reinterpret_cast<menu::fn::MenuItemTemplateBuild_t**>(storage);
+        std::byte* item = build(storage);
+        f_.menuItemDestroy(storage);
+        if (!item) return nullptr;
+        // A stateless std::function: vtable in the inline storage, impl pointing at it.
+        *reinterpret_cast<const menu::FuncImplVtable**>(item + menu::kItemCallback) = &kMenuCallback;
+        *reinterpret_cast<std::byte**>(item + menu::kItemCallbackImpl) = item + menu::kItemCallback;
+        return item;
+    }
+
+    static void* menuCallbackClone(void* where) {
+        *static_cast<const menu::FuncImplVtable**>(where) = &kMenuCallback;
+        return where;
+    }
+    static void* menuCallbackCopy(const void*, void* where) { return menuCallbackClone(where); }
+    static void* menuCallbackMove(void*, void* where) { return menuCallbackClone(where); }
+    static void menuCallbackCall(void*, void*, const std::uint32_t*) {
+        std::function<void()> callback;
+        {
+            std::scoped_lock lock(g_bridge->callbackMutex_);
+            callback = g_bridge->openMultiplayer_;
+        }
+        Logger::instance().write(LogLevel::info, callback ? "MULTIJUGADOR selected" : "MULTIJUGADOR: no handler");
+        if (!callback) return;
+        try {
+            callback(); // never let an exception unwind into the engine
+        } catch (const std::exception& error) {
+            Logger::instance().write(LogLevel::error, error.what());
+        }
+    }
+    static const void* menuCallbackNull(const void*) { return nullptr; }
+    static void menuCallbackDestroy(void*, bool) {} // lives inside the item
+    static constexpr menu::FuncImplVtable kMenuCallback{
+        &menuCallbackCopy, &menuCallbackMove, &menuCallbackCall,
+        &menuCallbackNull, &menuCallbackDestroy, &menuCallbackNull};
+
     sdk::AgentRecord* currentAgent() const {
         const auto index = *g_.agentIndex;
         return index >= 0 && index < 14 ? &g_.agents[index] : nullptr;
@@ -1259,6 +1490,18 @@ private:
     // ---- detours -----------------------------------------------------------
     static std::uint64_t hookKexGameTick(void* self) {
         auto& b = *g_bridge;
+        b.mainThread_ = GetCurrentThreadId();
+        if (!b.installed_.empty() && !b.loading_) {
+            if (*b.g_.gameMode != 1) b.ensureMenuButton();
+            if (b.openMainMenuPending_.exchange(false, std::memory_order_acq_rel) && b.exactBuild_ &&
+                *b.g_.gameMode != 1) {
+                using OpenPanel_t = void (*)(std::int32_t);
+                auto openPanel = reinterpret_cast<OpenPanel_t>(b.base_ + kMenuOpenPanelRva);
+                openPanel(sdk::menu::kMainMenuPanelId);
+            }
+            // Back on the title screen with no launch pending: a request was abandoned.
+            if (b.skipsArmed_ && b.menuLaunchReady_ && *b.g_.inTitle && !*b.g_.menuStartLevel) b.restoreSkips();
+        }
         // Menus, briefings and pause only: the game thread never ticks us there.
         if (!b.installed_.empty() && !b.loading_ &&
             (*b.g_.gameMode != 1 || *b.g_.paused || !*b.g_.playerObject)) {
@@ -1281,14 +1524,14 @@ private:
             b.tickBusy_ = false;
         }
         const auto result = b.f_.levelLoad(name, unused);
+        // Before the mission task reads g_skipBriefing again, even if the load failed.
+        const bool startingKit = b.startingKit_;
+        b.restoreSkips();
         if (!b.installed_.empty() && (result & 0xFF)) {
             while (b.tickBusy_.exchange(true)) SwitchToThread();
-            if (b.warpSkipActive_ && b.g_.skipBriefing) {
-                *b.g_.skipBriefing = b.savedSkipBriefing_;
-                b.warpSkipActive_ = false;
-            }
             ++b.levelInstance_;
             b.buildLevel(true);
+            if (startingKit) b.grantStartingKit();
             b.tickBusy_ = false;
         }
         b.loading_ = false;
@@ -1528,8 +1771,14 @@ private:
     std::vector<void*> installed_;
     std::vector<HookStatus> status_;
 
-    std::atomic<bool> tickBusy_{}, loading_{};
+    std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{};
     std::atomic<DWORD> gameThread_{}; // set only while gameTick runs
+    std::atomic<DWORD> mainThread_{}; // KEX main thread, from its tick
+    bool menuButtonReady_{}, menuLaunchReady_{};
+    std::mutex callbackMutex_;
+    std::function<void()> openMultiplayer_;
+    bool skipsArmed_{}, startingKit_{};
+    std::uint8_t savedSkipBriefing_{}, savedCutscenes_{};
     int suppress_{};
     std::optional<net::Rules> rules_;
     bool aiEnabled_{true};
@@ -1537,8 +1786,7 @@ private:
     int lastDeferredWarp_{};
 
     // per level
-    bool tablesBuilt_{}, generatorsParked_{}, missionCompleteNotified_{}, warpSkipActive_{};
-    std::uint8_t savedSkipBriefing_{};
+    bool tablesBuilt_{}, generatorsParked_{}, missionCompleteNotified_{};
     std::array<sdk::Wax*, net::kSprites.size()> waxes_{};
     std::vector<Enemy> enemies_;
     std::unordered_map<const SecObject*, std::uint32_t> enemyByObject_;
