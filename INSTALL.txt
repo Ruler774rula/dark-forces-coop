@@ -1,0 +1,41 @@
+STAR WARS: DARK FORCES REMASTER LAN CO-OP
+Installation guide for Steam on Windows x64
+
+INSTALL OR UPDATE
+
+1. Close the game.
+2. In your Steam Library, right-click STAR WARS: Dark Forces Remaster and
+   choose Manage > Browse local files.
+3. Extract dxgi.dll and df_coop.dll into that folder, next to
+   khonsu_Shipping_Steam_x64.exe. When updating this mod, replace both of
+   its DLLs. You can keep df_coop.ini and your df_maps folder.
+4. Launch the game from Steam and select Multiplayer from the main menu.
+   F9 or Insert opens the co-op quick menu.
+
+PLAY ON LAN
+
+1. Everyone must install the same release of the mod.
+2. One player selects Host game to open the lobby, then picks a mission.
+3. Other players select Join game, choose the lobby from the LAN list or
+   enter the host's local IPv4 address, then mark themselves ready.
+4. The host selects Start game. Press Enter at the end of a mission to
+   vote to continue.
+
+The default game port is UDP 27015. LAN discovery uses UDP 27016.
+Custom map downloads use TCP on the game port, 27015 by default.
+If Windows Firewall asks, allow the game on your private network.
+
+CUSTOM MAPS
+
+Put .gob files in df_maps inside the game folder. The host can select
+them under Custom maps in the mission dropdown. Guests can download
+missing maps from the lobby. A Steam launch option is unnecessary.
+
+UNINSTALL
+
+Close the game and remove dxgi.dll and df_coop.dll from the game folder.
+Remove df_coop.ini and df_coop.log if you want to delete the mod's saved
+settings and logs. Custom maps are stored separately in df_maps.
+
+Project and support
+https://github.com/Ruler774rula/dark-forces-coop

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dark_forces_coop VERSION 0.3.1 LANGUAGES C CXX)
+project(dark_forces_coop VERSION 0.3.2 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_SYSTEM_PROCESSOR MATCHES "ARM|arm|aarch")
     message(FATAL_ERROR "dark-forces-coop requires Windows x64")

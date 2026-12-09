@@ -31,7 +31,7 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
 
 ## Installation
 
-1. Copy `dxgi.dll` and `df_coop.dll` from the ZIP in `dist/` or your local build into the Steam game folder.
+1. Download the Windows x64 mod ZIP from [the latest GitHub release](https://github.com/Ruler774rula/dark-forces-coop/releases/latest). Extract `dxgi.dll` and `df_coop.dll` into the Steam game folder. The ZIP includes [installation instructions](INSTALL.txt).
 
    ```text
    .../steamapps/common/STAR WARS Dark Forces Remaster/
