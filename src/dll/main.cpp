@@ -72,6 +72,17 @@ struct Runtime {
 
 Runtime* runtime{};
 
+// The game ends through ExitProcess when its window is closed or Quit is chosen. Tell the other
+// players before the process goes: a host that vanishes silently leaves them waiting for a timeout.
+void (WINAPI* originalExitProcess)(UINT){};
+void WINAPI hookExitProcess(UINT code) {
+    if (runtime && runtime->initialized && !runtime->stopped) {
+        runtime->stopped = true;
+        runtime->session.stop();
+    }
+    originalExitProcess(code);
+}
+
 struct LifecycleGuard {
     LifecycleGuard() { AcquireSRWLockExclusive(&lifecycleLock); }
     ~LifecycleGuard() { ReleaseSRWLockExclusive(&lifecycleLock); }
@@ -92,6 +103,13 @@ extern "C" __declspec(dllexport) BOOL WINAPI DfCoopInitialize() {
         if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
             df::Logger::instance().write(df::LogLevel::error, "MinHook initialization failed");
             return FALSE;
+        }
+        if (const auto kernel = GetModuleHandleW(L"kernel32.dll")) {
+            if (auto* exitProcess = reinterpret_cast<void*>(GetProcAddress(kernel, "ExitProcess"));
+                exitProcess && MH_CreateHook(exitProcess, reinterpret_cast<void*>(&hookExitProcess),
+                                             reinterpret_cast<void**>(&originalExitProcess)) == MH_OK) {
+                MH_EnableHook(exitProcess);
+            }
         }
         if (runtime->bridge->installHooks()) bindMultiplayer(*runtime->bridge, runtime->overlay);
         if (!runtime->overlay.install()) {

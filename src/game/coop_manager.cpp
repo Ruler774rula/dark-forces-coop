@@ -207,8 +207,10 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     if (ready_ && (!sameLevel || worldReplaced || local_.loading)) {
         clearWorld(local_.loaded && wasLoaded_ && !worldReplaced && !local_.loading);
         submit(net::ReadyState{false});
-        if (!hosting && !local_.loaded && !local_.loading && local_.inMainMenu) {
-            session_.disconnect("Returned to main menu");
+        // Quitting the mission to the menu leaves the session. When the host does it the room is
+        // gone for everybody: the guests are sent back to their menus too.
+        if (!local_.loaded && !local_.loading && local_.inMainMenu) {
+            session_.disconnect(hosting ? english(Text::HostClosedLobby) : "Returned to main menu");
             return false;
         }
         campaignTransition_ = hosting;

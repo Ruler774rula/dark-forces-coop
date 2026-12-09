@@ -701,7 +701,9 @@ void CoopSession::handleLocal(Message message) {
     const auto id = state_.localId;
     const bool hosting = state_.mode == SessionMode::hosting;
     if (auto* gone = std::get_if<Disconnect>(&message)) {
-        if (hosting) broadcast(*gone);
+        if (hosting) {
+            for (int copy = 0; copy < 3; ++copy) broadcast(*gone); // UDP: say it more than once
+        }
         else sendTo(server_, *gone);
         finishClient(gone->reason, false);
         return;

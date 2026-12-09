@@ -793,6 +793,26 @@ TEST("a guest is sent back to the main menu when the host leaves, but not when i
     }
 }
 
+TEST("the host quitting the mission to the menu closes the room for everybody") {
+    Rig rig;
+    rig.start(identity("Host"));
+    rig.addClient(identity("C1"), 10 * one);
+    rig.addClient(identity("C2"), 20 * one);
+    rig.drive(1300);
+    rig.startMatch();
+    REQUIRE(rig.hostEngine.snapshot.loaded);
+
+    rig.hostEngine.abortToMainMenu();
+    rig.drive(1500);
+
+    CHECK_FALSE(rig.host->session->view().connected());
+    CHECK_EQ(rig.host->session->view().status, std::string("Host stopped the lobby"));
+    for (std::size_t i = 0; i < 2; ++i) {
+        CHECK_FALSE(rig.clients[i]->session->view().connected());
+        CHECK_EQ(rig.clientEngines[i]->menuReturns, 1u);
+    }
+}
+
 TEST("returning the session to the lobby aborts every engine to the main menu") {
     Rig rig;
     rig.start(identity("Host"));
