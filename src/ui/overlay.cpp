@@ -3162,6 +3162,8 @@ private:
 
     // Bottom right: the turning Alliance crest and how many want to skip.
     // The host went quiet (the guest waits, frozen) or is gone (back to the menu in a moment).
+    // Drawn in the game's own HUD glyphs straight over the frozen view, like its messages:
+    // no panel of our own.
     void networkNotice(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
         const auto leavingIn = manager_.hostLostMenuInMs();
         const bool stalled = view.hostStalled() && view.matchJoined && local.loaded;
@@ -3179,27 +3181,34 @@ private:
         }
         const auto* vp = ImGui::GetMainViewport();
         auto& draw = *ImGui::GetForegroundDrawList();
-        const float scale = vp->Size.y / 720.0f;
-        ImFont* heading = assets.heading ? assets.heading : ImGui::GetFont();
-        ImFont* body = assets.body ? assets.body : ImGui::GetFont();
-        const float titleSize = 30.0f * scale, bodySize = 22.0f * scale, icon = 54.0f * scale, pad = 22.0f * scale;
-        const auto titleExtent = heading->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title.c_str());
-        const auto bodyExtent = body->CalcTextSizeA(bodySize, FLT_MAX, 0.0f, detail.c_str());
-        const float textWidth = std::max(titleExtent.x, bodyExtent.x);
-        const float width = pad * 3.0f + icon + textWidth, height = std::max(icon, titleExtent.y + bodyExtent.y + 6.0f * scale) + pad * 2.0f;
-        const ImVec2 min{vp->Pos.x + (vp->Size.x - width) * 0.5f, vp->Pos.y + (vp->Size.y - height) * 0.42f};
-        const ImVec2 max{min.x + width, min.y + height};
-        draw.AddRectFilled(min, max, IM_COL32(0, 0, 0, 200), 6.0f * scale);
-        draw.AddRect(min, max, IM_COL32(200, 40, 30, 220), 6.0f * scale, 0, 2.0f * scale);
-        const float centre = (min.y + max.y) * 0.5f;
-        if (const auto* crest = rebelIcon(assets, false)) {
-            draw.AddImage(textureId(*crest), {min.x + pad, centre - icon * 0.5f}, {min.x + pad + icon, centre + icon * 0.5f});
-        }
-        const float textX = min.x + pad * 2.0f + icon;
-        const float top = centre - (titleExtent.y + 6.0f * scale + bodyExtent.y) * 0.5f;
-        drawShadowText(draw, heading, titleSize, {textX, top}, kNativeWhite, title.c_str(), 2.0f * scale);
-        drawShadowText(draw, body, bodySize, {textX, top + titleExtent.y + 6.0f * scale}, IM_COL32(235, 171, 0, 255),
-                       detail.c_str(), 1.5f * scale);
+        const auto& font = assets.hudFont;
+        // The HUD is a 320x200 screen stretched to the window; the font has two texels per HUD pixel.
+        const float pixelY = vp->Size.y / 200.0f;
+        float y = vp->Pos.y + vp->Size.y * 0.38f;
+        const auto line = [&](const std::string& text, float size, std::uint32_t tint) {
+            if (!font.valid()) {
+                ImFont* fallback = assets.body ? assets.body : ImGui::GetFont();
+                float pixels = pixelY * 4.5f * size;
+                const float fit = vp->Size.x * 0.9f / std::max(1.0f, fallback->CalcTextSizeA(pixels, FLT_MAX, 0.0f, text.c_str()).x);
+                if (fit < 1.0f) pixels *= fit;
+                const float width = fallback->CalcTextSizeA(pixels, FLT_MAX, 0.0f, text.c_str()).x;
+                drawShadowText(draw, fallback, pixels, {vp->Pos.x + (vp->Size.x - width) * 0.5f, y}, tint,
+                               text.c_str(), pixelY * 0.5f);
+                y += pixels;
+                return;
+            }
+            float sy = pixelY * 0.5f * size, sx = sy / 1.2f;
+            const float fit = vp->Size.x * 0.9f / std::max(1.0f, font.width(text) * sx);
+            if (fit < 1.0f) { sx *= fit; sy *= fit; }
+            const float x = vp->Pos.x + (vp->Size.x - font.width(text) * sx) * 0.5f;
+            const float shadow = pixelY * 0.5f * size;
+            font.draw(draw, text, x + shadow, y + shadow, sx, sy, IM_COL32(0, 0, 0, tint >> IM_COL32_A_SHIFT));
+            font.draw(draw, text, x, y, sx, sy, tint);
+            y += HudFont::kHeight * sy * 0.9f;
+        };
+        line(title, 1.25f, kNativeWhite);
+        y += 2.0f * pixelY;
+        line(detail, 0.85f, IM_COL32(255, 240, 210, 255));
     }
 
     void cutsceneSkipCounter(const net::SessionView& view, std::uint16_t cutscene, const GameAssets& assets) {
