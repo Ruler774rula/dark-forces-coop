@@ -4,8 +4,9 @@ Companion to [`engine-map.md`](engine-map.md), same build (PE timestamp `0x66308
 Addresses are RVAs. Symbols and patterns are in
 [`src/sdk/df_menu_offsets.h`](../src/sdk/df_menu_offsets.h).
 
-**Confidence.** The menu and launch parts come from static analysis and have **not been run
-in the game**. The sprite formats were decoded from the real `.gob` files.
+The addresses and layouts come from static analysis. The mod uses them for live menu
+insertion and mission launches. The sprite formats were decoded from the installed
+`.gob` files.
 
 ## 1. Main menu (`DarkMenuUI.cpp`)
 
@@ -32,13 +33,18 @@ needs only: append, move it to its place in the pointer array, rebuild.
 
 **What the bridge does.** It does not hook the builder: the menus are built once during
 engine init, and a DLL loaded from a proxy thread can be too late. Instead the
-`KexGameTick` detour checks the live main menu panel and inserts `MULTIJUGADOR` after the
+`KexGameTick` detour checks the live main menu panel and inserts the localized Multiplayer item after the
 item named `start` if it is missing. The item is made with the native factory; its
 `std::function` is a stateless object written into the item (`FuncImplVtable`). It calls
 `IEngineBridge::setOpenMultiplayerCallback`'s callback on the main thread. The menu stays
 open; the overlay draws over it.
 
 A missing pattern or an unexpected panel layout disables only this entry.
+
+The bridge reads the active KEX locale through the language code function at `11D1B0`.
+The native factory copies the label and hint to item offsets `0x80` and `0xA8`. The bridge
+updates both strings on the main thread when the locale changes. The overlay uses the
+same language selection.
 
 ## 2. Starting a mission from the main menu
 
@@ -65,6 +71,12 @@ The game thread (`A2900`) alternates between a title loop and a mission sequence
 
 The skips are restored when the level load returns (successful or not), when the title
 screen is reached with nothing pending, and on `uninstallHooks`.
+
+The native completion task at `A3820` checks the automatic mission-ending setting at
+`A383C` and `A3876` after returning from the Boolean cvar getter at `1380B0`. During a
+co-op session only those two reads are treated as manual. The HUD hook suppresses
+messages 461 and 462 in co-op so the vote can use that space. The pause menu hides
+its native next-mission action while the vote is active.
 
 **Inventory.** The engine applies the pilot's saved inventory for that mission (`C3390`).
 A mission the pilot never reached has an empty record, which would mean bare fists, so the
@@ -105,6 +117,16 @@ Cell data is stored by column, bottom to top, 8-bit, index 0 transparent. Uncomp
 `width * height` bytes after the header. Compressed: `u32 column[width]` after the header
 (relative to the cell), each column RLE: `0x80|n` = n transparent, `n` = n literal bytes.
 The palette is `SECBASE.PAL` (`dark.gob`), 256 RGB triples with 6-bit channels.
+
+### Remote player colors
+
+The bridge loads a separate WAX instance for each character and color used by
+teammates in the current level. The cell registrar at `F04F0` gets a texture-cache
+key that includes the color and the current level palette at `55ED30`. Classic
+cells are recolored after their indexed decode at `EFDA0`, preserving transparent
+and fullbright indices. HD cell pixels are tinted after the read that returns at
+`F03B3`, before the engine uploads them. The original sprite files are read
+through the game's archive loader.
 
 ## 6. WXX (`enhanced.gob`)
 

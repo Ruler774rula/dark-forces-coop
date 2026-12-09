@@ -3,10 +3,10 @@
 Target: `khonsu_Shipping_Steam_x64.exe`, 5,284,864 bytes, x64, PE timestamp `0x663083B1`,
 image base `0x140000000`. `.text` is not packed.
 
-**Confidence.** Everything here comes from static analysis (Ghidra 12.1.4 decompilation and
-listings). **Nothing has been run or hooked in a live game.** Function and field names are
-ours (they follow TheForceEngine where the code matches); the binary has no symbols for them.
-Items marked *inferred* are interpretations that need a runtime check.
+The layouts and addresses come from static analysis with Ghidra 12.1.4. The CTest
+scanner checks them against the supported executable. Function and field names follow
+The Force Engine where the code matches. Entries marked *inferred* still need runtime
+confirmation.
 
 Addresses below are RVAs (`VA - 0x140000000`). Byte patterns and typed function pointers are
 in [`src/sdk/df_offsets.h`](../src/sdk/df_offsets.h), layouts in
@@ -15,10 +15,12 @@ function at `0x140000000 + RVA`.
 
 ## Reproducing
 
+Set `GHIDRA_INSTALL_DIR` to the Ghidra installation and `DF_REMASTER_DIR` to the
+Steam game folder.
+
 ```powershell
-$env:JAVA_HOME = "C:\Program Files\Java\jdk-21.0.10"
-$gh  = "E:\ghidra_12.1.4_PUBLIC_20260921\ghidra_12.1.4_PUBLIC\support\analyzeHeadless.bat"
-$exe = "E:\SteamLibrary\steamapps\common\STAR WARS Dark Forces Remaster\khonsu_Shipping_Steam_x64.exe"
+$gh = Join-Path $env:GHIDRA_INSTALL_DIR "support\analyzeHeadless.bat"
+$exe = Join-Path $env:DF_REMASTER_DIR "khonsu_Shipping_Steam_x64.exe"
 $prj = "$env:LOCALAPPDATA\Temp\df_ghidra"
 & $gh $prj DFRemaster -import $exe                      # once
 foreach ($s in "DumpDecomp.java", "DumpAsm.java") {
