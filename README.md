@@ -19,7 +19,7 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
 ## Features
 
 - Host a LAN lobby or join through automatic discovery or direct IPv4. You can also join a match in progress.
-- Choose one of eight characters, preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys.
+- Choose one of four armed characters, preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys.
 - Play the full campaign, the Vault's Avenger prototype or a custom GOB map. The lobby starts the mission for everyone and can transfer a missing map from the host.
 - Share objectives, keys and world events such as doors and elevators. The mod synchronizes enemies, projectiles and explosions. Teammates appear on the TAB and PDA automaps.
 - Chat in the lobby or press **T** or **Y** in a mission. Press **Enter** to send and **Esc** to cancel. Press **F9** or **Insert** for the quick menu.
@@ -76,7 +76,7 @@ Use the included bot to fill a local lobby or serve a custom map for transfer te
 ## Source layout
 
 - `src/game/` and `src/sdk/` contain the engine bridge, co-op simulation, interpolation and native layouts.
-- `src/net/` contains protocol v3, UDP sessions and LAN discovery, plus TCP map downloads.
+- `src/net/` contains protocol v4, UDP sessions and LAN discovery, plus TCP map downloads.
 - `src/ui/` contains the multiplayer screens, HUD and in-game asset loaders. The translations are in [`src/common/strings.inc`](src/common/strings.inc).
 - `src/proxy/` contains the DXGI loader. `src/bot/` contains the command-line test host and client.
 - `tests/` contains the CTest suites. `re/` contains analysis scripts.

@@ -30,7 +30,7 @@ Slot slot(std::uint8_t index) {
     value.occupied = true;
     value.ready = (index % 2) != 0;
     value.alive = true;
-    value.identity = ident("Player " + std::to_string(index), static_cast<std::uint8_t>(index),
+    value.identity = ident("Player " + std::to_string(index), static_cast<std::uint8_t>(index % kSprites.size()),
                            {static_cast<std::uint8_t>(index), 10, 20});
     value.incarnation = 100 + index;
     value.health = static_cast<std::uint16_t>(100 + index);
@@ -141,7 +141,7 @@ std::vector<std::pair<const char*, Packet>> samples() {
     add("ChatMessage", ChatMessage{6, "hello coop"});
     add("ReadyState", ReadyState{true});
     add("SetLobbyReady", SetLobbyReady{true});
-    add("UpdateProfile", UpdateProfile{ident("Bob", 6, {7, 8, 9})});
+    add("UpdateProfile", UpdateProfile{ident("Bob", 2, {7, 8, 9})});
     add("UpdateLobbyConfig", UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
     add("StartMatch", StartMatch{true});
     add("ReturnToLobby", ReturnToLobby{});
@@ -239,12 +239,12 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kMaxPacket, std::size_t{1536});
     CHECK_EQ(kMaxName, std::size_t{32});
     CHECK_EQ(kMaxChat, std::size_t{160});
-    CHECK_EQ(kProtocolVersion, std::uint16_t{3});
+    CHECK_EQ(kProtocolVersion, std::uint16_t{4});
     CHECK_EQ(kGamePort, std::uint16_t{27015});
     CHECK_EQ(kDiscoveryPort, std::uint16_t{27016});
     CHECK_EQ(kHostId, std::uint8_t{0});
     CHECK_EQ(kNoPlayer, std::uint8_t{255});
-    CHECK_EQ(kSprites.size(), std::size_t{8});
+    CHECK_EQ(kSprites.size(), std::size_t{4});
     CHECK_EQ(kLevelNames.size(), std::size_t{15});
     CHECK_EQ(std::variant_size_v<Message>, std::size_t{28});
     CHECK_EQ(samples().size(), std::variant_size_v<Message>);
@@ -337,9 +337,9 @@ TEST("protocol v2 lobby and match control messages round-trip field by field") {
     REQUIRE(readyOff.has_value());
     CHECK_FALSE(readyOff->ready);
 
-    const auto profile = roundTrip(UpdateProfile{ident("Boba Fett", 6, {12, 34, 56})});
+    const auto profile = roundTrip(UpdateProfile{ident("Bossk", 3, {12, 34, 56})});
     REQUIRE(profile.has_value());
-    expectIdentity(profile->identity, ident("Boba Fett", 6, {12, 34, 56}));
+    expectIdentity(profile->identity, ident("Bossk", 3, {12, 34, 56}));
 
     const auto config = roundTrip(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
     REQUIRE(config.has_value());
@@ -411,9 +411,9 @@ TEST("protocol v2 fields are validated individually") {
     CHECK(encode({0, badSprite}).empty());
     const auto spriteOffset = firstDifference(
         encoded(UpdateProfile{ident("Alice", 3, {9, 8, 7})}),
-        encoded(UpdateProfile{ident("Alice", 4, {9, 8, 7})}));
+        encoded(UpdateProfile{ident("Alice", 2, {9, 8, 7})}));
     EXPECT_REJECT_AT(profile, spriteOffset, kSprites.size());
-    EXPECT_ACCEPT_AT(profile, spriteOffset, 7);
+    EXPECT_ACCEPT_AT(profile, spriteOffset, kSprites.size() - 1);
 
     const auto config = encoded(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
     REQUIRE_EQ(config.size(), std::size_t{20});
@@ -437,7 +437,7 @@ TEST("structured fuzz over protocol v2 messages stays canonical and crash free")
         {"DiscoveryPong", DiscoveryPong{1, 2, 28000, 3, 2, 8, "Host", "Level", true}},
         {"LobbyState", fullLobby()},
         {"SetLobbyReady", SetLobbyReady{true}},
-        {"UpdateProfile", UpdateProfile{ident("Fuzz", 5, {1, 2, 3})}},
+        {"UpdateProfile", UpdateProfile{ident("Fuzz", 1, {1, 2, 3})}},
         {"UpdateLobbyConfig", UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 3, 1}},
         {"StartMatch", StartMatch{true}},
         {"ReturnToLobby", ReturnToLobby{}},

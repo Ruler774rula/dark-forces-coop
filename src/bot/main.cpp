@@ -180,7 +180,7 @@ struct Bot {
             const auto updateTestProfile = [&] {
                 auto profile = view.lobby.slots[view.localId].identity;
                 profile.name = "Ready-" + std::to_string(view.localId);
-                profile.sprite = static_cast<std::uint8_t>(7 - view.localId);
+                profile.sprite = static_cast<std::uint8_t>((7 - view.localId) % kSprites.size());
                 profile.color = {static_cast<std::uint8_t>(200 - view.localId * 11), 90, 180};
                 session.updateProfile(std::move(profile));
             };
@@ -215,7 +215,7 @@ struct Bot {
                         everReady[id] |= slot.lobbyReady;
                     }
                     if (slot.occupied && slot.identity.name == "Ready-" + std::to_string(id) &&
-                        slot.identity.sprite == 7 - id &&
+                        slot.identity.sprite == (7 - id) % kSprites.size() &&
                         slot.identity.color == Color{static_cast<std::uint8_t>(200 - id * 11), 90, 180}) ++profileCount;
                 }
                 if (opts.startWhenReady && count >= opts.startWhenReady && readyCount == count &&

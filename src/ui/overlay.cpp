@@ -67,8 +67,7 @@ constexpr ImU32 kNativeLegendBg = IM_COL32(0, 0, 0, 240);        // opaque enoug
 constexpr float kNativeLegendRatio = 40.0f / 444.444458f;        // exact bar height ratio in 1402343c0
 constexpr double kMenuTransitionSec = 0.250;                     // exact menu_transitionTime = 250ms
 constexpr std::array kCharacterLabels{
-    Text::Commando, Text::CrixMadine, Text::BobaFett, Text::Stormtrooper,
-    Text::ImperialOfficer, Text::ReeYees, Text::Bossk, Text::GamorreanGuard
+    Text::Commando, Text::Stormtrooper, Text::ImperialOfficer, Text::Bossk
 };
 constexpr std::array kMissionLabels{
     Text::SecretBase, Text::Talay, Text::Anoat, Text::ResearchFacility,
@@ -1728,7 +1727,8 @@ private:
             (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
             pressed = true;
         }
-        const bool highlighted = hovered || focused;
+        const bool ring = focused && ImGui::GetIO().NavVisible; // not after a mouse click
+        const bool highlighted = hovered || ring;
         auto& draw = *ImGui::GetWindowDrawList();
         const ImVec2 end{pos.x + w, pos.y + h};
         const ImU32 fill = active ? IM_COL32(130, 18, 18, 255)
@@ -1736,8 +1736,8 @@ private:
                          : IM_COL32(78, 14, 14, 245);
         draw.AddRectFilled(pos, end, fill, 2.0f);
         draw.AddRect(pos, end, highlighted ? IM_COL32(255, 92, 92, 255) : IM_COL32(175, 42, 42, 230),
-                     2.0f, 0, focused ? 2.5f : 1.8f);
-        if (focused) {
+                     2.0f, 0, ring ? 2.5f : 1.8f);
+        if (ring) {
             if (const auto* crest = rebelIcon(assets, true)) {
                 const float isz = std::min(18.0f, h - 10.0f);
                 draw.AddImage(textureId(*crest), {pos.x + 8.0f, pos.y + (h - isz) * 0.5f},
@@ -1767,7 +1767,8 @@ private:
             (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
             pressed = true;
         }
-        const bool highlighted = hovered || focused;
+        const bool ring = focused && ImGui::GetIO().NavVisible; // not after a mouse click
+        const bool highlighted = hovered || ring;
         const float alpha = ImGui::GetStyle().Alpha;
         auto& draw = *ImGui::GetWindowDrawList();
         const ImVec2 end{pos.x + w, pos.y + h};
@@ -1784,7 +1785,7 @@ private:
                 const ImU32 tint = highlighted ? IM_COL32(0, 152, 0, static_cast<int>(150 * alpha))
                                                : IM_COL32(0, 125, 0, static_cast<int>(90 * alpha));
                 draw.AddRectFilled({pos.x + 5, pos.y + 4}, {end.x - 5, end.y - 4}, tint);
-            } else if (focused && !active) {
+            } else if (ring && !active) {
                 draw.AddRectFilled({pos.x + 5, pos.y + 4}, {end.x - 5, end.y - 4},
                                    IM_COL32(0, 142, 0, static_cast<int>(110 * alpha)));
             }
@@ -1796,7 +1797,7 @@ private:
             draw.AddRectFilled(pos, end, fill, 2.0f);
             draw.AddRect(pos, end, highlighted ? IM_COL32(215, 36, 36, alphaByte) : IM_COL32(34, 140, 40, alphaByte), 2.0f, 0, 2.0f);
         }
-        if (focused) {
+        if (ring) {
             draw.AddRect({pos.x - 1.0f, pos.y - 1.0f}, {end.x + 1.0f, end.y + 1.0f},
                          IM_COL32(58, 232, 66, alphaByte), 2.0f, 0, 2.2f);
             if (const auto* crest = rebelIcon(assets, true)) {
@@ -1829,7 +1830,8 @@ private:
             (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
             pressed = true;
         }
-        const bool highlighted = hovered || focused;
+        const bool ring = focused && ImGui::GetIO().NavVisible; // not after a mouse click
+        const bool highlighted = hovered || ring;
         const auto alphaByte = static_cast<ImU32>(std::clamp(ImGui::GetStyle().Alpha, 0.0f, 1.0f) * 255.0f);
         auto& draw = *ImGui::GetWindowDrawList();
         const GameTexture& tex = left
@@ -1844,7 +1846,7 @@ private:
             drawShadowText(draw, ImGui::GetFont(), ImGui::GetFontSize(),
                            {pos.x + sz * 0.3f, pos.y + sz * 0.15f}, kNativeWhite, left ? "<" : ">", 1.0f);
         }
-        if (focused) {
+        if (ring) {
             draw.AddRect(pos, {pos.x + sz, pos.y + sz}, IM_COL32(58, 232, 66, alphaByte), 2.0f, 0, 2.0f);
         }
         return pressed;
@@ -2151,7 +2153,7 @@ private:
                         (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
                         activated = true;
                     }
-                    if (cardHovered || cardFocused) {
+                    if (cardHovered || activated || (cardFocused && ImGui::GetIO().NavVisible)) {
                         hoveredRosterSlot_ = slotId;
                         if (cardHovered) {
                             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

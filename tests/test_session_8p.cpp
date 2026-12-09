@@ -418,7 +418,7 @@ TEST("protocol v2 lobby workflow keeps profiles, readiness and rules live until 
 
     // Profile edits are live and reach the host and every peer.
     for (int i = 0; i < 7; ++i) {
-        const auto sprite = static_cast<std::uint8_t>(i + 1);
+        const auto sprite = static_cast<std::uint8_t>((i + 1) % kSprites.size());
         const Color color{static_cast<std::uint8_t>(10 * i), static_cast<std::uint8_t>(20 + i),
                           static_cast<std::uint8_t>(30 + i)};
         CHECK(lobby.clients[static_cast<std::size_t>(i)]->session->updateProfile(
@@ -428,7 +428,7 @@ TEST("protocol v2 lobby workflow keeps profiles, readiness and rules live until 
     for (int i = 0; i < 7; ++i) {
         const auto id = lobby.clients[static_cast<std::size_t>(i)]->session->view().localId;
         const auto expectedName = "P" + std::to_string(i + 1);
-        const auto expectedSprite = static_cast<std::uint8_t>(i + 1);
+        const auto expectedSprite = static_cast<std::uint8_t>((i + 1) % kSprites.size());
         CHECK_EQ(lobby.host->session->view().lobby.slots[id].identity.name, std::string(expectedName));
         CHECK_EQ(lobby.host->session->view().lobby.slots[id].identity.sprite, expectedSprite);
         for (const auto& client : lobby.clients) {

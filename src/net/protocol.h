@@ -11,12 +11,12 @@
 namespace df::net {
 inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
 inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
-inline constexpr std::uint16_t kProtocolVersion = 3, kGamePort = 27015, kDiscoveryPort = 27016;
+inline constexpr std::uint16_t kProtocolVersion = 4, kGamePort = 27015, kDiscoveryPort = 27016;
 inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
 
+// Only actors with a gun and their own walking and firing frames.
 inline constexpr std::array kSprites{
-    "COMMANDO.WAX", "CRIX.WAX", "BOBAFETT.WAX", "STORMFIN.WAX",
-    "OFFCFIN.WAX", "REEYEES.WAX", "BOSSK.WAX", "GAMGUARD.WAX"
+    "COMMANDO.WAX", "STORMFIN.WAX", "OFFCFIN.WAX", "BOSSK.WAX"
 };
 inline constexpr std::array kLevelNames{
     "Secret Base", "Talay: Tak Base", "Anoat City", "Research Facility",
