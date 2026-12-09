@@ -172,9 +172,6 @@ bool inMainMenu(const Snapshot& local) {
     return !local.loaded && !local.loading;
 }
 
-std::string missionTitle(std::uint8_t index, const net::MapRef& map) {
-    return map.custom() ? formatText(Text::MapTitle, map.name.c_str()) : tr(kMissionLabels[index]);
-}
 
 ImTextureID textureId(const GameTexture& texture) {
     return reinterpret_cast<ImTextureID>(texture.view.Get());
@@ -813,13 +810,27 @@ private:
                     pendingCapturePath_ = path;
                     captureFrames_ = 2;
                 }
-            } else if (verb == "map") {
-                std::string name;
-                std::getline(ss >> std::ws, name);
+            } else if (verb == "map" || verb == "playlist") {
+                // "map NAME[:level]" selects; "playlist A:0 campaign:3 ..." sets the list.
                 maps_.refresh();
+                std::vector<net::Mission> picked;
+                std::string token;
+                while (ss >> token) {
+                    const auto colon = token.find(':');
+                    const auto name = token.substr(0, colon);
+                    const int level = colon == std::string::npos ? -1 : std::atoi(token.c_str() + colon + 1);
+                    if (name == "campaign") picked.push_back({static_cast<std::uint8_t>(std::max(0, level)), {}});
+                    for (const auto& entry : maps_.list()) {
+                        if (entry.ref.name != name) continue;
+                        picked.push_back({static_cast<std::uint8_t>(level < 0 ? std::countr_zero(entry.ref.levels) : level),
+                                          entry.ref});
+                    }
+                }
                 const auto view = session_.view();
-                for (const auto& entry : maps_.list()) {
-                    if (entry.ref.name == name) session_.updateLobbyConfig(view.lobby.rules, 0, view.lobby.difficulty, entry.ref);
+                if (verb == "playlist") {
+                    setPlaylist(view, picked);
+                } else if (!picked.empty()) {
+                    session_.updateLobbyConfig(view.lobby.rules, picked[0].level, view.lobby.difficulty, picked[0].map);
                 }
             } else if (verb == "join") {
                 int port = joinPort_;
@@ -832,7 +843,7 @@ private:
                 }
             } else if (verb == "download") {
                 const auto view = session_.view();
-                downloader_.start(view.server, view.lobby.map);
+                if (const auto missing = missingMap(view.lobby)) downloader_.start(view.server, *missing);
             } else if (verb == "ready") {
                 session_.setLobbyReady(true);
             } else if (verb == "startmatch") {
@@ -850,6 +861,10 @@ private:
                 int open = 1;
                 ss >> open;
                 openSettingsPopup_ = (open != 0);
+            } else if (verb == "listpopup") {
+                openListPopup_ = true;
+            } else if (verb == "complete") {
+                const_cast<game::IEngineBridge&>(engine_).completeMissionForTest();
             } else if (verb == "playerpopup") {
                 int slot = -1;
                 ss >> slot;
@@ -1090,12 +1105,17 @@ private:
         const bool playing = view.connected() && view.matchJoined && view.lobby.inMatch &&
             local.loaded && !local.loading && local.levelIndex == view.level.levelIndex;
         chatEligible_ = playing;
+        const auto cutscene = engine_.cutscene();
         const bool voteActive = playing && view.lobby.missionComplete &&
             view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].occupied;
-        missionVoteEligible_.store(voteActive && screen_.load() == OverlayScreen::None &&
-                                   !chatOpen_.load() && !local.pauseMenuOpen,
+        const bool cutsceneVote = view.connected() && cutscene.id != 0;
+        // Enter belongs to the overlay while there is something to vote on.
+        missionVoteEligible_.store((voteActive || cutsceneVote) && screen_.load() == OverlayScreen::None &&
+                                   !chatOpen_.load() && (cutsceneVote || !local.pauseMenuOpen),
                                    std::memory_order_release);
-        if (missionVoteTogglePending_.exchange(false, std::memory_order_acq_rel) &&
+        const bool enter = missionVoteTogglePending_.exchange(false, std::memory_order_acq_rel);
+        updateCutsceneVote(view, cutscene, enter && cutsceneVote);
+        if (enter && !cutsceneVote &&
             voteActive && screen_.load() == OverlayScreen::None && !chatOpen_.load() && !local.pauseMenuOpen) {
             const bool currentlyReady = view.lobby.slots[view.localId].lobbyReady;
             session_.setLobbyReady(!currentlyReady);
@@ -1106,13 +1126,15 @@ private:
         auto screen = screen_.load();
         if (view.epoch != uiEpoch_) {
             uiEpoch_ = view.epoch;
-            wasInMatch_ = wasMatchJoined_ = wasConnected_ = false;
+            wasInMatch_ = wasMatchJoined_ = wasConnected_ = lobbyPending_ = false;
             profilePending_ = false;
         }
         if (view.connected() && view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].occupied) {
             if (screen == OverlayScreen::ServerBrowser) screen = OverlayScreen::Lobby;
             if (wasInMatch_ && !view.lobby.inMatch) {
-                screen = OverlayScreen::Lobby;
+                screen = OverlayScreen::None;
+                lobbyPending_ = true;
+                endingExpected_ = view.lobby.campaignEnded && wasMatchJoined_;
                 forceStart_ = false;
             } else if (view.matchJoined && view.lobby.inMatch && !wasMatchJoined_ && wasConnected_ &&
                        screen == OverlayScreen::Lobby && hasMap(view.level.map)) {
@@ -1121,7 +1143,16 @@ private:
             wasConnected_ = true;
             wasInMatch_ = view.lobby.inMatch;
             wasMatchJoined_ = view.matchJoined;
+            if (view.lobby.inMatch) lobbyPending_ = false;
+            // The lobby waits until the campaign's ending cutscenes are over.
+            const bool ending = endingExpected_ && view.lobby.rules.cutscenes && (engine_.endingPlaying() ||
+                (local.loaded && local.levelIndex == net::kCampaignLevelCount - 1));
+            if (lobbyPending_ && !ending) {
+                screen = OverlayScreen::Lobby;
+                lobbyPending_ = false;
+            }
         } else if (wasConnected_) {
+            lobbyPending_ = false;
             if (screen == OverlayScreen::Lobby) screen = OverlayScreen::ServerBrowser;
             wasConnected_ = wasInMatch_ = wasMatchJoined_ = false;
         }
@@ -1137,6 +1168,7 @@ private:
             fullScreen(screen, view, local, assets, tb);
         } else {
             drawClosingTransition(tb);
+            if (cutsceneVote) cutsceneSkipCounter(view, cutscene.id, assets);
             if (voteActive && !local.pauseMenuOpen) missionCompleteBanner(view, assets);
             if (playing || forceChat_) cornerChat(view);
             if (showMenuFallback_) menuFallback();
@@ -1368,6 +1400,8 @@ private:
 
             if (IsIconic(gameHwnd) || !IsWindowVisible(gameHwnd) || (!gameFocused && !focus)) {
                 ShowWindow(overlayHwnd, SW_HIDE);
+                // Hidden, but the team's skip vote still has to reach this game.
+                updateCutsceneVote(session_.view(), engine_.cutscene(), false);
                 std::this_thread::sleep_for(std::chrono::milliseconds(32));
                 continue;
             }
@@ -1606,17 +1640,13 @@ private:
                 session_.changeLevel(selectedLevel_, view.level.difficulty, selectedCustom_);
             }
             ImGui::SameLine();
-            const bool hasNext = !view.level.map.custom() &&
-                static_cast<std::size_t>(view.level.levelIndex) + 1 < net::kCampaignLevelCount;
+            const bool hasNext = net::nextMission(view.lobby).has_value();
             ImGui::BeginDisabled(!hasNext);
             if (local.loaded && local.missionComplete) {
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.36f, 0.08f, 1.0f});
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.72f, 0.48f, 0.11f, 1.0f});
             }
-            if (ImGui::SmallButton(tr(Text::NextMissionButton)) && hasNext) {
-                const auto nextIdx = static_cast<std::uint8_t>(view.level.levelIndex + 1);
-                session_.changeLevel(nextIdx, view.level.difficulty);
-            }
+            if (ImGui::SmallButton(tr(Text::NextMissionButton)) && hasNext) session_.advanceMission();
             if (local.loaded && local.missionComplete) ImGui::PopStyleColor(2);
             ImGui::EndDisabled();
             ImGui::SameLine();
@@ -2418,56 +2448,117 @@ private:
         maps_.refresh(); // only new or changed files are read again
     }
 
-    // Campaign missions followed by the custom maps found on this PC.
-    bool missionCombo(const char* id, std::uint8_t& level, net::MapRef& map) {
-        scanMaps();
-        bool changed = false;
-        if (!ImGui::BeginCombo(id, missionTitle(level, map).c_str(), ImGuiComboFlags_HeightLarge)) return false;
+    // The mission's name; custom campaigns add the title their JEDI.LVL gives each level.
+    std::string missionName(std::uint8_t level, const net::MapRef& map) const {
+        if (!map.custom()) return tr(kMissionLabels[level]);
+        if (std::popcount(map.levels) <= 1) return map.name;
+        for (const auto& entry : maps_.list()) {
+            if (entry.ref.hash == map.hash && level < entry.titles.size() && !entry.titles[level].empty()) {
+                return map.name + " - " + entry.titles[level];
+            }
+        }
+        return map.name + " - " + std::to_string(level + 1);
+    }
+    std::string missionTitle(std::uint8_t level, const net::MapRef& map) const {
+        return map.custom() ? formatText(Text::MapTitle, missionName(level, map).c_str()) : missionName(level, map);
+    }
+
+    // The custom maps on this PC, the Vault and the campaign. Returns what was clicked;
+    // with wholeMaps, a custom campaign also offers all of its missions at once.
+    std::vector<net::Mission> missionChoices(const net::Mission* current, bool wholeMaps) {
+        std::vector<net::Mission> picked;
+        const auto option = [&](const std::string& label, std::uint8_t level, const net::MapRef& map) {
+            const bool selected = current && current->level == level && current->map.custom() == map.custom() &&
+                                  (!map.custom() || current->map.hash == map.hash);
+            ImGui::PushID(level);
+            if (ImGui::Selectable(label.c_str(), selected, ImGuiSelectableFlags_None)) picked = {{level, map}};
+            ImGui::PopID();
+        };
         const auto custom = maps_.list();
         if (!custom.empty()) {
-            ImGui::TextColored(kAmber, tr(Text::CustomMaps));
+            ImGui::TextColored(kAmber, "%s", tr(Text::CustomMaps));
             for (std::size_t i = 0; i < custom.size(); ++i) {
+                const auto& map = custom[i].ref;
+                const int levels = std::popcount(map.levels);
                 ImGui::PushID(static_cast<int>(i));
-                if (ImGui::Selectable(custom[i].ref.name.c_str(), map.hash == custom[i].ref.hash && map.custom())) {
-                    level = 0;
-                    map = custom[i].ref;
-                    changed = true;
+                if (levels <= 1) {
+                    option(map.name, static_cast<std::uint8_t>(std::countr_zero(map.levels)), map);
+                } else {
+                    if (wholeMaps) {
+                        const auto label = formatText(Text::AddAllMissions, map.name.c_str(), unsigned(levels));
+                        if (ImGui::Selectable(label.c_str())) {
+                            for (std::uint8_t level = 0; level < net::kCampaignLevelCount; ++level) {
+                                if (map.has(level)) picked.push_back({level, map});
+                            }
+                        }
+                    } else {
+                        ImGui::TextDisabled("%s", map.name.c_str());
+                    }
+                    ImGui::Indent();
+                    for (std::uint8_t level = 0; level < net::kCampaignLevelCount; ++level) {
+                        if (!map.has(level)) continue;
+                        const auto& titles = custom[i].titles;
+                        const auto title = level < titles.size() && !titles[level].empty()
+                            ? titles[level] : std::to_string(level + 1);
+                        option(std::to_string(level + 1) + ". " + title, level, map);
+                    }
+                    ImGui::Unindent();
                 }
                 ImGui::PopID();
             }
             ImGui::Separator();
         }
-        ImGui::TextColored(kAmber, tr(Text::Vault));
-        if (ImGui::Selectable(tr(Text::AvengerPrototype), !map.custom() && level == net::kAvengerLevelIndex)) {
-            level = net::kAvengerLevelIndex;
-            map = {};
-            changed = true;
-        }
+        ImGui::TextColored(kAmber, "%s", tr(Text::Vault));
+        option(tr(Text::AvengerPrototype), net::kAvengerLevelIndex, {});
         ImGui::Separator();
-        ImGui::TextColored(kAmber, tr(Text::Campaign));
-        for (std::size_t i = 0; i < net::kCampaignLevelCount; ++i) {
-            if (ImGui::Selectable(tr(kMissionLabels[i]), !map.custom() && level == i)) {
-                level = static_cast<std::uint8_t>(i);
-                map = {};
-                changed = true;
-            }
+        ImGui::TextColored(kAmber, "%s", tr(Text::Campaign));
+        for (std::uint8_t level = 0; level < net::kCampaignLevelCount; ++level) {
+            option(tr(kMissionLabels[level]), level, {});
         }
-        ImGui::EndCombo();
-        return changed;
+        return picked;
     }
 
-    // Shown to a player who does not have the lobby's map yet.
-    void mapDownload(const net::SessionView& view, const GameAssets& assets) {
-        const auto& map = view.lobby.map;
-        if (!map.custom()) return;
+    bool missionCombo(const char* id, std::uint8_t& level, net::MapRef& map) {
         scanMaps();
-        if (hasMap(map)) {
-            ImGui::TextColored(kGreen, tr(Text::MapInstalled));
+        if (!ImGui::BeginCombo(id, missionTitle(level, map).c_str(), ImGuiComboFlags_HeightLarge)) return false;
+        const net::Mission current{level, map};
+        const auto picked = missionChoices(&current, false);
+        ImGui::EndCombo();
+        if (picked.empty()) return false;
+        level = picked[0].level;
+        map = picked[0].map;
+        return true;
+    }
+
+    // Replaces the host's mission list; whatever does not fit is left out.
+    void setPlaylist(const net::SessionView& view, const std::vector<net::Mission>& missions) {
+        net::Playlist playlist;
+        for (const auto& mission : missions) playlist.add(mission);
+        session_.updateLobbyConfig(view.lobby.rules, view.lobby.levelIndex, view.lobby.difficulty,
+                                   view.lobby.map, std::move(playlist));
+    }
+
+    std::optional<net::MapRef> missingMap(const net::LobbyState& lobby) const {
+        for (const auto& map : net::requiredMaps(lobby)) {
+            if (!hasMap(map)) return map;
+        }
+        return std::nullopt;
+    }
+
+    // Shown to a player who does not have the lobby's maps yet.
+    void mapDownload(const net::SessionView& view, const GameAssets& assets) {
+        if (net::requiredMaps(view.lobby).empty()) return;
+        scanMaps();
+        const auto missing = missingMap(view.lobby);
+        if (!missing) {
+            ImGui::TextColored(kGreen, "%s", tr(Text::MapInstalled));
             return;
         }
+        const auto& map = *missing;
         const auto status = downloader_.status();
         const bool current = status.map == map;
-        ImGui::TextColored(kAmber, tr(Text::MapMissing));
+        ImGui::TextColored(kAmber, "%s", tr(Text::MapMissing));
+        ImGui::TextUnformatted(map.name.c_str());
         if (current && status.state == net::MapDownloader::State::downloading) {
             char text[48];
             std::snprintf(text, sizeof text, tr(Text::DownloadProgress), status.received / 1048576.0, map.size / 1048576.0);
@@ -2484,36 +2575,22 @@ private:
         if (nativeActionButton(label, assets, {-1, 36}, true)) downloader_.start(view.server, map);
     }
 
-    void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
-        groupTitle(tr(Text::MissionUpper), &assets);
-        auto mission = view.lobby.levelIndex;
-        auto map = view.lobby.map;
-        auto difficulty = static_cast<int>(view.lobby.difficulty);
-        auto rules = view.lobby.rules;
-        ImGui::BeginDisabled(!host || view.lobby.inMatch);
-        ImGui::SetNextItemWidth(-1);
-        bool changed = missionCombo("##mission", mission, map);
-        const auto& icon = assets.difficulty[difficulty];
-        if (icon.view) {
-            ImGui::Image(textureId(icon), {34, 34 * float(icon.height) / float(icon.width)});
-            ImGui::SameLine();
-        }
-        ImGui::SetNextItemWidth(-1);
-        changed |= ImGui::Combo("##difficulty", &difficulty, translatedLabels(kDifficultyLabels).data(), static_cast<int>(kDifficultyLabels.size()));
-        ImGui::EndDisabled();
-        if (!host) mapDownload(view, assets);
-        if (nativeActionButton(tr(Text::RoomSettings), assets, {-1, 36}, false) || std::exchange(openSettingsPopup_, false)) {
-            ImGui::OpenPopup("##room_settings");
-        }
+    // A popup on the game's panel art. Pair a true result with endPanelPopup().
+    bool beginPanelPopup(const char* id, const char* title, const char* footer, const GameAssets& assets, float width, float height) {
         const auto* vp = ImGui::GetMainViewport();
         const float sc = std::clamp(vp->Size.y / 1080.0f, 0.65f, 1.35f);
-        const ImVec2 popSize{std::min(vp->Size.x * 0.72f, 650.0f * sc), std::min(vp->Size.y * 0.72f, 470.0f * sc)};
+        const ImVec2 popSize{std::min(vp->Size.x * 0.72f, width * sc), std::min(vp->Size.y * 0.72f, height * sc)};
         ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
         ImGui::SetNextWindowSize(popSize, ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
         ImGui::PushStyleColor(ImGuiCol_PopupBg, {0, 0, 0, 0});
-        if (ImGui::BeginPopup("##room_settings", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+        if (!ImGui::BeginPopup(id, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar(2);
+            return false;
+        }
+        {
             const auto pos = ImGui::GetWindowPos();
             const auto sz = ImGui::GetWindowSize();
             auto& draw = *ImGui::GetWindowDrawList();
@@ -2525,25 +2602,158 @@ private:
             }
             ImFont* hdrFont = assets.barFont ? assets.barFont : (assets.heading ? assets.heading : ImGui::GetFont());
             const float hdrSize = std::clamp(hdrFont->FontSize * 0.85f * sc, 16.0f, 24.0f);
-            const char* hdrText = tr(Text::RoomSettings);
+            const char* hdrText = title;
             const auto hts = hdrFont->CalcTextSizeA(hdrSize, FLT_MAX, 0.0f, hdrText);
             drawShadowText(draw, hdrFont, hdrSize,
                            {pos.x + (sz.x - hts.x) * 0.5f, pos.y + sz.y * 0.060f - hts.y * 0.5f},
                            kNativeWhite, hdrText, 1.5f);
 
-            char footerBuf[96];
-            std::snprintf(footerBuf, sizeof(footerBuf), tr(Text::RoomPort), unsigned(view.gamePort));
-            const auto fts = hdrFont->CalcTextSizeA(hdrSize * 0.85f, FLT_MAX, 0.0f, footerBuf);
+            const auto fts = hdrFont->CalcTextSizeA(hdrSize * 0.85f, FLT_MAX, 0.0f, footer);
             drawShadowText(draw, hdrFont, hdrSize * 0.85f,
                            {pos.x + (sz.x - fts.x) * 0.5f, pos.y + sz.y * 0.946f - fts.y * 0.5f},
-                           IM_COL32(225, 232, 225, 255), footerBuf, 1.5f);
+                           IM_COL32(225, 232, 225, 255), footer, 1.5f);
 
             const ImVec2 innerPos{pos.x + sz.x * 0.088f, pos.y + sz.y * 0.125f};
             const ImVec2 innerSz{sz.x * 0.806f, sz.y * 0.745f};
             ImGui::SetCursorScreenPos(innerPos);
             ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 6});
-            if (ImGui::BeginChild("##settings_inner", innerSz, ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened)) {
+            if (ImGui::BeginChild("##panel_inner", innerSz, ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened)) return true;
+        }
+        endPanelPopup();
+        return false;
+    }
+
+    void endPanelPopup() {
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::EndPopup();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+    }
+
+    void missionListPopup(const net::SessionView& view, const GameAssets& assets, bool host) {
+        char footer[64];
+        std::snprintf(footer, sizeof footer, "%u / %u", unsigned(view.lobby.playlist.size()), unsigned(net::kMaxPlaylist));
+        if (!beginPanelPopup("##mission_list", tr(Text::MissionList), footer, assets, 1050.0f, 760.0f)) return;
+        scanMaps();
+        const bool editable = host && !view.lobby.inMatch;
+        auto missions = view.lobby.playlist.missions();
+        bool changed = false;
+        ImGui::PushTextWrapPos();
+        ImGui::TextDisabled("%s", tr(Text::ListHint));
+        ImGui::PopTextWrapPos();
+        const float buttons = 46.0f;
+        const float height = std::max(60.0f, ImGui::GetContentRegionAvail().y - buttons);
+        if (editable) {
+            const float half = ImGui::GetContentRegionAvail().x * 0.46f;
+            if (ImGui::BeginChild("##available", {half, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) {
+                ImGui::TextUnformatted(tr(Text::AvailableMissions));
+                ImGui::Separator();
+                for (auto& picked : missionChoices(nullptr, true)) {
+                    missions.push_back(std::move(picked));
+                    changed = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::SameLine();
+        }
+        if (ImGui::BeginChild("##order", {0, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) {
+            ImGui::TextUnformatted(tr(Text::PlayOrder));
+            ImGui::Separator();
+            const auto shown = view.lobby.playlist.missions();
+            for (std::size_t i = 0; i < shown.size() && !changed; ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                if (editable) {
+                    ImGui::BeginDisabled(i == 0);
+                    if (ImGui::ArrowButton("##up", ImGuiDir_Up)) {
+                        std::swap(missions[i], missions[i - 1]);
+                        changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0, 3);
+                    ImGui::BeginDisabled(i + 1 == shown.size());
+                    if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
+                        std::swap(missions[i], missions[i + 1]);
+                        changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0, 3);
+                    if (ImGui::Button("X", {ImGui::GetFrameHeight(), 0})) {
+                        missions.erase(missions.begin() + static_cast<std::ptrdiff_t>(i));
+                        changed = true;
+                    }
+                    ImGui::SameLine();
+                }
+                ImGui::AlignTextToFramePadding();
+                const bool current = view.lobby.inMatch && i == view.lobby.playlistIndex;
+                const auto row = std::to_string(i + 1) + ". " + missionName(shown[i].level, shown[i].map);
+                ImGui::TextColored(current ? kAmber : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", row.c_str());
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+        if (editable) {
+            ImGui::BeginDisabled(view.lobby.playlist.empty());
+            if (nativeActionButton(tr(Text::ClearList), assets, {180, 38}, false)) {
+                missions.clear();
+                changed = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+        if (nativeActionButton(tr(Text::Close), assets, {165, 38}, true) ||
+            (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+            ImGui::CloseCurrentPopup();
+        }
+        if (changed && editable) setPlaylist(view, missions);
+        endPanelPopup();
+    }
+
+    void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
+        groupTitle(tr(Text::MissionUpper), &assets);
+        auto mission = view.lobby.levelIndex;
+        auto map = view.lobby.map;
+        auto difficulty = static_cast<int>(view.lobby.difficulty);
+        auto rules = view.lobby.rules;
+        const auto& playlist = view.lobby.playlist;
+        bool changed = false;
+        if (!playlist.empty()) {
+            scanMaps();
+            ImGui::TextColored(kAmber, tr(Text::ListProgress), unsigned(view.lobby.playlistIndex + 1),
+                               unsigned(playlist.size()));
+            ImGui::PushTextWrapPos();
+            ImGui::TextUnformatted(missionTitle(mission, map).c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::BeginDisabled(!host || view.lobby.inMatch);
+        if (playlist.empty()) {
+            ImGui::SetNextItemWidth(-1);
+            changed = missionCombo("##mission", mission, map);
+        }
+        const auto& icon = assets.difficulty[difficulty];
+        if (icon.view) {
+            ImGui::Image(textureId(icon), {34, 34 * float(icon.height) / float(icon.width)});
+            ImGui::SameLine();
+        }
+        ImGui::SetNextItemWidth(-1);
+        changed |= ImGui::Combo("##difficulty", &difficulty, translatedLabels(kDifficultyLabels).data(), static_cast<int>(kDifficultyLabels.size()));
+        ImGui::EndDisabled();
+        if (!host) mapDownload(view, assets);
+        const auto listLabel = playlist.empty() ? std::string(tr(Text::MissionList))
+            : formatText(Text::MissionListCount, unsigned(playlist.size()));
+        if (nativeActionButton(listLabel.c_str(), assets, {-1, 36}, false) || std::exchange(openListPopup_, false)) {
+            ImGui::OpenPopup("##mission_list");
+        }
+        missionListPopup(view, assets, host);
+        // Its button sits in the bottom row, to leave this column room for the chat.
+        if (std::exchange(openSettingsPopup_, false)) {
+            ImGui::OpenPopup("##room_settings");
+        }
+        char footer[96];
+        std::snprintf(footer, sizeof footer, tr(Text::RoomPort), unsigned(view.gamePort));
+        if (beginPanelPopup("##room_settings", tr(Text::RoomSettings), footer, assets, 700.0f, 720.0f)) {
                 ImGui::BeginDisabled(!host || view.lobby.inMatch);
                 int seats = rules.maxPlayers;
                 const auto minimum = std::max(2, count);
@@ -2560,6 +2770,7 @@ private:
                 }
                 changed |= ImGui::Checkbox(tr(Text::WeaponStayHint), &rules.weaponStay);
                 changed |= ImGui::Checkbox(tr(Text::SharedKeys), &rules.sharedKeys);
+                changed |= ImGui::Checkbox(tr(Text::ShowCutscenes), &rules.cutscenes);
                 ImGui::EndDisabled();
                 if (host) {
                     ImGui::Spacing();
@@ -2577,16 +2788,10 @@ private:
                     (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
                     ImGui::CloseCurrentPopup();
                 }
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor();
-            ImGui::EndPopup();
+            endPanelPopup();
         }
-        ImGui::PopStyleColor();
-        ImGui::PopStyleVar(2);
         if (changed && host && !view.lobby.inMatch) {
-            session_.updateLobbyConfig(rules, mission, static_cast<std::uint8_t>(difficulty), map);
+            session_.updateLobbyConfig(rules, mission, static_cast<std::uint8_t>(difficulty), map, view.lobby.playlist);
             if (config_.rules != rules) {
                 config_.rules = rules;
                 saved();
@@ -2629,7 +2834,7 @@ private:
         if (view.lobby.inMatch) {
             ImGui::TextColored(kAmber, tr(Text::GameInProgress),
                                missionTitle(view.lobby.levelIndex, view.lobby.map).c_str());
-            ImGui::BeginDisabled(!hasMap(view.lobby.map));
+            ImGui::BeginDisabled(missingMap(view.lobby).has_value());
             if (nativeActionButton(view.matchJoined ? tr(Text::ResumeGame) : tr(Text::JoinMatch), assets, {245, 42}, true)) {
                 if (view.matchJoined) setScreen(OverlayScreen::None);
                 else session_.joinMatch();
@@ -2651,7 +2856,7 @@ private:
             ImGui::EndDisabled();
             ImGui::SameLine();
         } else {
-            ImGui::BeginDisabled(!ownSlot.lobbyReady && !hasMap(view.lobby.map));
+            ImGui::BeginDisabled(!ownSlot.lobbyReady && missingMap(view.lobby).has_value());
             if (nativeActionButton(ownSlot.lobbyReady ? tr(Text::Unready) : tr(Text::Ready), assets, {214, 42}, true)) {
                 session_.setLobbyReady(!ownSlot.lobbyReady);
             }
@@ -2662,6 +2867,8 @@ private:
             session_.disconnect(host ? english(Text::HostClosedLobby) : english(Text::LeftSession));
             setScreen(host ? OverlayScreen::MultiplayerHub : OverlayScreen::ServerBrowser);
         }
+        ImGui::SameLine();
+        if (nativeActionButton(tr(Text::RoomSettings), assets, {188, 42}, false)) openSettingsPopup_ = true;
     }
 
     void drawBottomLegend(ImDrawList& draw, ImVec2 vpPos, ImVec2 vpSize, float scale, const GameAssets& assets,
@@ -2920,6 +3127,58 @@ private:
     }
 
     // Drawn like the game's own HUD messages: its orange bitmap font straight over the view, no panel.
+    // A cutscene is skipped once everyone watching it has asked to.
+    void updateCutsceneVote(const net::SessionView& view, game::IEngineBridge::Cutscene cutscene, bool enter) {
+        auto& engine = const_cast<game::IEngineBridge&>(engine_);
+        engine.setCutsceneVoting(view.connected());
+        if (!view.connected()) {
+            cutsceneId_ = 0;
+            return;
+        }
+        const auto now = net::monotonicMilliseconds();
+        const bool skip = cutscene.id && (enter || cutscene.skipRequested ||
+                                          (cutscene.id == cutsceneId_ && cutsceneSkip_));
+        if (cutscene.id != cutsceneId_) cutsceneSince_ = now;
+        // Send changes at once, and again while the lobby disagrees: a message that crosses
+        // a level change is dropped.
+        const bool changed = cutscene.id != cutsceneId_ || skip != cutsceneSkip_;
+        const bool stale = view.localId < net::kMaxPlayers &&
+            (view.lobby.slots[view.localId].cutscene != cutscene.id ||
+             view.lobby.slots[view.localId].skipCutscene != skip);
+        if (changed || (stale && now >= cutsceneResend_)) {
+            if (session_.setCutscene(cutscene.id, skip)) {
+                cutsceneId_ = cutscene.id;
+                cutsceneSkip_ = skip;
+                cutsceneResend_ = now + 500;
+            }
+        }
+        // Wait a moment so that players still loading the same cutscene are counted.
+        if (!skip || now - cutsceneSince_ < 1500 || view.localId >= net::kMaxPlayers) return;
+        const auto& own = view.lobby.slots[view.localId];
+        const auto tally = net::skipTally(view.lobby, cutscene.id);
+        if (own.cutscene == cutscene.id && own.skipCutscene && tally.ready == tally.watching) engine.skipCutscene();
+    }
+
+    // Bottom right: the turning Alliance crest and how many want to skip.
+    void cutsceneSkipCounter(const net::SessionView& view, std::uint16_t cutscene, const GameAssets& assets) {
+        const auto tally = net::skipTally(view.lobby, cutscene);
+        if (!tally.watching) return;
+        const auto* vp = ImGui::GetMainViewport();
+        auto& draw = *ImGui::GetForegroundDrawList();
+        const float scale = vp->Size.y / 720.0f;
+        ImFont* font = assets.heading ? assets.heading : ImGui::GetFont();
+        const float size = 30.0f * scale, icon = 42.0f * scale, margin = 24.0f * scale, gap = 10.0f * scale;
+        char text[16];
+        std::snprintf(text, sizeof text, "%d/%d", tally.ready, tally.watching);
+        const auto extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+        const float right = vp->Pos.x + vp->Size.x - margin, centre = vp->Pos.y + vp->Size.y - margin - icon * 0.5f;
+        const float left = right - extent.x - gap - icon;
+        if (const auto* crest = rebelIcon(assets, false)) {
+            draw.AddImage(textureId(*crest), {left, centre - icon * 0.5f}, {left + icon, centre + icon * 0.5f});
+        }
+        drawShadowText(draw, font, size, {right - extent.x, centre - extent.y * 0.5f}, kNativeWhite, text, 2.0f * scale);
+    }
+
     void missionCompleteBanner(const net::SessionView& view, const GameAssets& assets) {
         const auto& font = assets.hudFont;
         const auto* vp = ImGui::GetMainViewport();
@@ -2960,8 +3219,7 @@ private:
             if (slot.lobbyReady) ++readyCount;
         }
         const bool ownReady = view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].lobbyReady;
-        const bool nextMission = !view.lobby.map.custom() &&
-            static_cast<std::size_t>(view.lobby.levelIndex) + 1 < net::kCampaignLevelCount;
+        const auto next = net::nextMission(view.lobby);
 
         line(tr(Text::MissionComplete), 2.0f, kBright);
         y += 3.0f * pixelY;
@@ -2976,10 +3234,10 @@ private:
         }
         y += 3.0f * pixelY;
         if (view.lobby.advanceCountdownSec > 0) {
-            line(formatText(nextMission ? Text::VoteNextCountdown : Text::VoteLobbyCountdown,
+            line(formatText(next ? Text::VoteNextCountdown : Text::VoteLobbyCountdown,
                             unsigned(view.lobby.advanceCountdownSec)), 1.0f, kBright);
-        } else if (nextMission) {
-            line(formatText(Text::VoteNextReady, readyCount, total, tr(kMissionLabels[view.lobby.levelIndex + 1])),
+        } else if (next) {
+            line(formatText(Text::VoteNextReady, readyCount, total, missionName(next->level, next->map).c_str()),
                  0.75f, kBright);
         } else {
             line(formatText(Text::VoteLobbyReady, readyCount, total), 0.75f, kBright);
@@ -3223,7 +3481,10 @@ private:
     int hoveredRosterSlot_{-1}, selectedRosterSlot_{-1}, inspectSlot_{-1}, openPlayerPopupSlot_{-1};
     bool openPlayerPopupNow_{}, focusLobbyChat_{};
     ImVec2 playerPopupPos_{};
-    bool wasChatOpen_{}, forceChat_{}, wasInMatch_{}, wasMatchJoined_{}, wasConnected_{}, fallbackHovered_{}, showMenuFallback_{}, forceStart_{};
+    bool wasChatOpen_{}, forceChat_{}, wasInMatch_{}, wasMatchJoined_{}, wasConnected_{}, fallbackHovered_{}, showMenuFallback_{}, forceStart_{}, lobbyPending_{}, endingExpected_{};
+    std::uint16_t cutsceneId_{};
+    bool cutsceneSkip_{};
+    std::uint64_t cutsceneSince_{}, cutsceneResend_{};
     bool profilePending_{};
     std::uint64_t nextProfileAt_{};
     std::uint64_t uiEpoch_{};
@@ -3237,7 +3498,7 @@ private:
     std::uint32_t selectedEpoch_{};
     std::uint8_t selectedLevel_{};
     net::MapRef selectedCustom_;
-    bool openSettingsPopup_{};
+    bool openListPopup_{}, openSettingsPopup_{};
     bool installed_{}, platformReady_{}, rendererReady_{};
     VtableTargets targets_;
     unsigned resizeCount_{};

@@ -9,11 +9,28 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace df::net;
 namespace fs = std::filesystem;
 
 namespace {
+std::string archive(const std::vector<std::pair<std::string, std::string>>& files) {
+    auto word = [](std::uint32_t v) {
+        std::string s;
+        for (int i = 0; i < 4; ++i) s += static_cast<char>(v >> (8 * i));
+        return s;
+    };
+    std::string data, directory = word(static_cast<std::uint32_t>(files.size()));
+    for (auto [name, bytes] : files) {
+        directory += word(static_cast<std::uint32_t>(8 + data.size())) + word(static_cast<std::uint32_t>(bytes.size()));
+        name.resize(13, '\0');
+        directory += name;
+        data += bytes;
+    }
+    return "GOB\n" + word(static_cast<std::uint32_t>(8 + data.size())) + data + directory;
+}
+
 // A minimal well-formed GOB: header, payload, then a one entry directory.
 std::string gob(const std::string& payload) {
     auto word = [](std::uint32_t v) {
@@ -88,8 +105,10 @@ TEST("the lobby carries the custom map and refuses an unsafe one") {
     lobby.map.name = "..\\evil";
     CHECK(encode({1, lobby}).empty());
     lobby.map.name = "WPLANT";
-    lobby.levelIndex = 3; // a custom mission is always the first level of its archive
+    lobby.levelIndex = 3; // not one of the archive's missions
     CHECK(encode({1, lobby}).empty());
+    lobby.map.levels = 0b1000;
+    CHECK_FALSE(encode({1, lobby}).empty());
 }
 
 TEST("the library lists valid missions only, once each") {
@@ -105,6 +124,34 @@ TEST("the library lists valid missions only, once each") {
     REQUIRE_EQ(maps.size(), std::size_t{1});
     CHECK_EQ(maps[0].ref.name, std::string("copy"));
     CHECK(library.find(maps[0].ref).has_value());
+}
+
+TEST("an archive's missions come from its level list and its level files") {
+    TempDir dir("contents");
+    const std::string list = "LEVELS 3\r\nThe Docks, DOCKS, x\r\nThe Mines,  MINES, x\r\nEscape, ESCAPE, x\r\n// end\r\n";
+    write(dir.path / "campaign.gob", archive({{"JEDI.LVL", list}, {"DOCKS.LEV", "1"}, {"MINES.LEV", "2"}, {"ESCAPE.LEV", "3"}}));
+    const auto campaign = df::mapContents(dir.path / "campaign.gob");
+    CHECK_EQ(campaign.levels, std::uint16_t{0b111});
+    REQUIRE_EQ(campaign.titles.size(), std::size_t{3});
+    CHECK_EQ(campaign.titles[1], std::string("The Mines"));
+
+    // A full list that only replaces one level: just that one is this map's.
+    write(dir.path / "partial.gob", archive({{"JEDI.LVL", list}, {"mines.lev", "2"}}));
+    CHECK_EQ(df::mapContents(dir.path / "partial.gob").levels, std::uint16_t{0b010});
+
+    // A classic mod without a list replaces campaign missions by name.
+    write(dir.path / "replace.gob", archive({{"TALAY.LEV", "x"}, {"ARC.LEV", "y"}}));
+    CHECK_EQ(df::mapContents(dir.path / "replace.gob").levels, std::uint16_t{(1 << 1) | (1 << 13)});
+    write(dir.path / "assets.gob", archive({{"X.BM", "x"}}));
+    CHECK_EQ(df::mapContents(dir.path / "assets.gob").levels, std::uint16_t{1});
+
+    df::MapLibrary library(dir.path);
+    library.refresh();
+    for (const auto& entry : library.list()) {
+        if (entry.ref.name != "campaign") continue;
+        CHECK_EQ(entry.ref.levels, std::uint16_t{0b111});
+        CHECK_EQ(entry.titles.size(), std::size_t{3});
+    }
 }
 
 TEST("a guest downloads the selected map from the host over TCP") {

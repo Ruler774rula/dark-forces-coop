@@ -1,5 +1,6 @@
 #include "net/protocol.h"
 
+#include <algorithm>
 #include <bit>
 #include <concepts>
 #include <type_traits>
@@ -63,18 +64,29 @@ public:
         ok &= !v.name.empty() && v.sprite < kSprites.size();
     }
     void value(Rules& v) {
-        (*this)(v.maxPlayers, v.friendlyFire, v.doomRespawn, v.weaponStay, v.sharedKeys, v.respawnDelaySec);
+        (*this)(v.maxPlayers, v.friendlyFire, v.doomRespawn, v.weaponStay, v.sharedKeys, v.respawnDelaySec,
+                v.cutscenes);
         ok &= v.maxPlayers >= 2 && v.maxPlayers <= kMaxPlayers && v.respawnDelaySec <= 60;
     }
     void value(Slot& v) {
         value(v.occupied);
-        if (v.occupied) (*this)(v.ready, v.alive, v.lobbyReady, v.identity, v.incarnation, v.health, v.shields, v.pingMs);
+        if (v.occupied) (*this)(v.ready, v.alive, v.lobbyReady, v.identity, v.incarnation, v.health, v.shields, v.pingMs, v.cutscene, v.skipCutscene);
     }
     void value(MapRef& v) {
         string(v.name, kMaxMapName);
         if (!ok || v.name.empty()) return;
-        (*this)(v.size, v.hash);
-        ok &= validMapName(v.name) && v.size != 0;
+        (*this)(v.size, v.hash, v.levels);
+        ok &= validMapName(v.name) && v.size != 0 && v.levels != 0 && v.levels < (1u << kCampaignLevelCount);
+    }
+    void value(PlaylistEntry& v) { (*this)(v.level, v.map); }
+    void value(Playlist& v) {
+        list(v.maps, kMaxPlaylistMaps);
+        list(v.entries, kMaxPlaylist);
+        for (const auto& map : v.maps) ok &= map.custom();
+        for (const auto& entry : v.entries) {
+            ok &= entry.map == kCampaignMap ? entry.level < kLevelNames.size()
+                : entry.map < v.maps.size() && v.maps[entry.map].has(entry.level);
+        }
     }
     void value(ElevatorState& v) { (*this)(v.id, v.height, v.state); }
     void value(EnemyState& v) { (*this)(v.enemyNetId, v.pos, v.yaw, v.sectorId, v.animState, v.frame, v.hp, v.flags); }
@@ -155,18 +167,20 @@ void fields(Archive<R>& a, T& m) {
     } else if constexpr (std::same_as<T, Disconnect> || std::same_as<T, Kick>) {
         a.string(m.reason, kMaxChat);
     } else if constexpr (std::same_as<T, LobbyState>) {
-        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty, m.map, m.missionComplete, m.advanceCountdownSec);
+        a(m.rules, m.slots, m.inMatch, m.levelIndex, m.difficulty, m.map, m.missionComplete, m.advanceCountdownSec,
+          m.playlist, m.playlistIndex, m.campaignEnded);
         std::size_t occupied{};
         for (const auto& slot : m.slots) occupied += slot.occupied;
         a.ok &= occupied <= m.rules.maxPlayers && m.levelIndex <= kLastLevel && m.difficulty <= 2 &&
-            (!m.map.custom() || m.levelIndex == 0) && m.advanceCountdownSec <= 30 &&
+            (!m.map.custom() || m.map.has(m.levelIndex)) && m.advanceCountdownSec <= 30 &&
+            (m.playlist.empty() ? m.playlistIndex == 0 : m.playlistIndex < m.playlist.size()) &&
             (m.missionComplete || m.advanceCountdownSec == 0);
     } else if constexpr (std::same_as<T, LevelChange>) {
         a(m.levelIndex, m.difficulty, m.sessionGeneration);
         a.string(m.levelName, 48);
         a(m.map);
         a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && m.sessionGeneration != 0 &&
-            (!m.map.custom() || m.levelIndex == 0);
+            (!m.map.custom() || m.map.has(m.levelIndex));
     } else if constexpr (std::same_as<T, PlayerState>) {
         a.player(m.playerId);
         a(m.seq, m.timestampMs, m.incarnation, m.pos, m.vel, m.yaw, m.pitch, m.sectorId, m.weaponId,
@@ -204,11 +218,13 @@ void fields(Archive<R>& a, T& m) {
         a.ok &= !m.text.empty();
     } else if constexpr (std::same_as<T, ReadyState> || std::same_as<T, SetLobbyReady>) {
         a(m.ready);
+    } else if constexpr (std::same_as<T, CutsceneState>) {
+        a(m.cutscene, m.skip);
     } else if constexpr (std::same_as<T, UpdateProfile>) {
         a(m.identity);
     } else if constexpr (std::same_as<T, UpdateLobbyConfig>) {
-        a(m.rules, m.levelIndex, m.difficulty, m.map);
-        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && (!m.map.custom() || m.levelIndex == 0);
+        a(m.rules, m.levelIndex, m.difficulty, m.map, m.playlist);
+        a.ok &= m.levelIndex <= kLastLevel && m.difficulty <= 2 && (!m.map.custom() || m.map.has(m.levelIndex));
     } else if constexpr (std::same_as<T, StartMatch>) {
         a(m.force);
     }
@@ -294,5 +310,63 @@ bool reliable(const Message& message) {
         !std::holds_alternative<Ping>(message) && !std::holds_alternative<Pong>(message) &&
         !std::holds_alternative<PlayerState>(message) && !std::holds_alternative<EnemySnapshot>(message) &&
         !std::holds_alternative<ElevatorSync>(message);
+}
+
+Mission Playlist::at(std::size_t index) const {
+    const auto& entry = entries.at(index);
+    return {entry.level, entry.map < maps.size() ? maps[entry.map] : MapRef{}};
+}
+
+std::vector<Mission> Playlist::missions() const {
+    std::vector<Mission> result;
+    for (std::size_t i = 0; i < entries.size(); ++i) result.push_back(at(i));
+    return result;
+}
+
+bool Playlist::add(const Mission& mission) {
+    if (entries.size() >= kMaxPlaylist) return false;
+    std::uint8_t slot = kCampaignMap;
+    if (mission.map.custom()) {
+        std::size_t i = 0;
+        while (i < maps.size() && maps[i].hash != mission.map.hash) ++i;
+        if (i == maps.size()) {
+            if (maps.size() >= kMaxPlaylistMaps) return false;
+            maps.push_back(mission.map);
+        }
+        slot = static_cast<std::uint8_t>(i);
+    }
+    entries.push_back({mission.level, slot});
+    return true;
+}
+
+SkipTally skipTally(const LobbyState& lobby, std::uint16_t cutscene) {
+    SkipTally tally;
+    for (const auto& slot : lobby.slots) {
+        if (!cutscene || !slot.occupied || slot.cutscene != cutscene) continue;
+        ++tally.watching;
+        tally.ready += slot.skipCutscene;
+    }
+    return tally;
+}
+
+std::vector<MapRef> requiredMaps(const LobbyState& lobby) {
+    auto maps = lobby.playlist.maps;
+    // The host can switch mid-match to a map that is not on the list.
+    if (lobby.map.custom() && std::none_of(maps.begin(), maps.end(),
+            [&](const MapRef& map) { return map.hash == lobby.map.hash; })) maps.push_back(lobby.map);
+    return maps;
+}
+
+std::optional<Mission> nextMission(const LobbyState& lobby) {
+    if (!lobby.playlist.empty()) {
+        const std::size_t next = std::size_t{lobby.playlistIndex} + 1;
+        if (next < lobby.playlist.size()) return lobby.playlist.at(next);
+        return std::nullopt;
+    }
+    // A campaign, shipped or custom, carries on with its next mission. The Avenger stands alone.
+    for (auto level = std::uint8_t(lobby.levelIndex + 1); level < kCampaignLevelCount; ++level) {
+        if (!lobby.map.custom() || lobby.map.has(level)) return Mission{level, lobby.map};
+    }
+    return std::nullopt;
 }
 } // namespace df::net

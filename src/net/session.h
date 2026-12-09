@@ -73,12 +73,17 @@ public:
     bool send(Message message, std::uint64_t epoch, std::uint32_t generation);
     bool kick(std::uint8_t id, std::string reason = "Removed by host");
     bool setLobbyReady(bool ready);
+    bool setCutscene(std::uint16_t cutscene, bool skip);
     bool updateProfile(Identity identity);
-    bool updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map = {});
+    // A non-empty playlist wins over level and map: the match starts with its first mission.
+    bool updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map = {},
+                           Playlist playlist = {});
     bool startMatch(bool force = false);
     bool returnToLobby();
     bool joinMatch();
     bool reportMissionComplete();
+    // The host moves on to whatever follows, without a vote. False when nothing does.
+    bool advanceMission();
     bool changeLevel(std::uint8_t index, std::uint8_t difficulty = 1, MapRef map = {});
     bool disconnect(std::string reason = "Left session");
     [[nodiscard]] SessionView view() const;
@@ -94,7 +99,8 @@ private:
     struct KickCommand { std::uint8_t id; std::string reason; };
     struct SendCommand { Message message; std::uint64_t epoch; std::uint32_t generation; };
     struct MissionCompleteCommand { std::uint64_t epoch; std::uint32_t generation; };
-    using Command = std::variant<SendCommand, KickCommand, MissionCompleteCommand>;
+    struct AdvanceCommand { std::uint64_t epoch; std::uint32_t generation; };
+    using Command = std::variant<SendCommand, KickCommand, MissionCompleteCommand, AdvanceCommand>;
 
     void publish();
     void emit(const Message& message);
@@ -112,7 +118,8 @@ private:
     void admit(Endpoint endpoint, const JoinRequest& request);
     void remove(std::uint8_t id, std::string reason, bool sendKick);
     void applyLevel(LevelChange level);
-    void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map);
+    void transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map,
+                    bool campaignEnded = false);
     void evaluateMissionAdvance();
     void completeMissionAdvance();
     void applyPlayer(const PlayerState& state);

@@ -200,6 +200,14 @@ struct MockEngine final : df::game::IEngineBridge {
         return true;
     }
 
+    // The campaign ending leaves the mission for the menu once its cutscenes are over.
+    int endings{};
+    bool playEnding() override {
+        ++endings;
+        abortToMainMenu();
+        return true;
+    }
+
     // Same engine-visible outcome, but initiated by the player instead of the DLL.
     void abortToMainMenu() {
         snapshot.loaded = false;

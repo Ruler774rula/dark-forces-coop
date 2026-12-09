@@ -128,12 +128,23 @@ public:
     virtual void setOpenMultiplayerCallback(std::function<void()>) {}
     // Aborts the running mission back to the main menu, like the pause menu does.
     virtual bool returnToMainMenu() { return false; }
+    // Ends the completed last mission of the campaign: the game's ending cutscenes (unless
+    // the player turned cutscenes off) and then the main menu.
+    virtual bool playEnding() { return false; }
+    virtual bool endingPlaying() const { return false; }
+    // The cutscene on screen (0 for none) and whether the player has tried to skip it.
+    struct Cutscene { std::uint16_t id{}; bool skipRequested{}; };
+    virtual Cutscene cutscene() const { return {}; }
+    // While voting, the player's skip button only raises skipRequested: skipCutscene() skips.
+    virtual void setCutsceneVoting(bool) {}
+    virtual void skipCutscene() {}
     virtual void openMainMenu() {}
     // Mounts a custom mission archive (empty id restores the campaign). Only works from
     // the main menu; returns true once localPlayer().mapId matches.
     virtual bool selectMap(const std::string& /*id*/, const std::filesystem::path& /*gob*/) { return false; }
     virtual AutomapSnapshot automapState() const { return {}; }
     virtual void setAutomapForTest(bool /*open*/, std::int32_t /*zoom*/ = 0) {}
+    virtual void completeMissionForTest() {}
 };
 
 using GameTick = void (*)(void* context);

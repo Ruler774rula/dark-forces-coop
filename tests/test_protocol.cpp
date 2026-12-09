@@ -146,6 +146,7 @@ std::vector<std::pair<const char*, Packet>> samples() {
     add("StartMatch", StartMatch{true});
     add("ReturnToLobby", ReturnToLobby{});
     add("JoinMatch", JoinMatch{});
+    add("CutsceneState", CutsceneState{1450, true});
     return list;
 }
 
@@ -247,9 +248,9 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kNoPlayer, std::uint8_t{255});
     CHECK_EQ(kSprites.size(), std::size_t{4});
     CHECK_EQ(kLevelNames.size(), std::size_t{15});
-    CHECK_EQ(std::variant_size_v<Message>, std::size_t{28});
+    CHECK_EQ(std::variant_size_v<Message>, std::size_t{29});
     CHECK_EQ(samples().size(), std::variant_size_v<Message>);
-    static_assert(std::variant_size_v<Message> == 28, "one sample per message variant");
+    static_assert(std::variant_size_v<Message> == 29, "one sample per message variant");
 }
 
 TEST("every message variant round-trips and re-encodes canonically") {
@@ -417,7 +418,7 @@ TEST("protocol v2 fields are validated individually") {
     EXPECT_ACCEPT_AT(profile, spriteOffset, kSprites.size() - 1);
 
     const auto config = encoded(UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 11, 2});
-    REQUIRE_EQ(config.size(), std::size_t{20});
+    REQUIRE_EQ(config.size(), std::size_t{23});
     EXPECT_REJECT_AT(config, 11, 1);  // maxPlayers below 2
     EXPECT_REJECT_AT(config, 11, 9);  // maxPlayers above 8
     EXPECT_REJECT_AT(config, 12, 2);  // friendlyFire is a bool byte
@@ -425,10 +426,11 @@ TEST("protocol v2 fields are validated individually") {
     EXPECT_REJECT_AT(config, 14, 2);  // weaponStay
     EXPECT_REJECT_AT(config, 15, 2);  // sharedKeys
     EXPECT_REJECT_AT(config, 16, 61); // respawnDelaySec
-    EXPECT_ACCEPT_AT(config, 17, kAvengerLevelIndex); // El Vengador (Vault bonus level)
-    EXPECT_REJECT_AT(config, 17, kLevelNames.size()); // level index past the table
-    EXPECT_REJECT_AT(config, 18, 3);  // difficulty
-    EXPECT_ACCEPT_AT(config, 18, 2);
+    EXPECT_REJECT_AT(config, 17, 2);  // cutscenes
+    EXPECT_ACCEPT_AT(config, 18, kAvengerLevelIndex); // El Vengador (Vault bonus level)
+    EXPECT_REJECT_AT(config, 18, kLevelNames.size()); // level index past the table
+    EXPECT_REJECT_AT(config, 19, 3);  // difficulty
+    EXPECT_ACCEPT_AT(config, 19, 2);
     CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, static_cast<std::uint8_t>(kLevelNames.size()), 0}}).empty());
     CHECK(encode({0, UpdateLobbyConfig{Rules{8, true, false, true, false, 12}, 0, 3}}).empty());
 }
@@ -989,6 +991,68 @@ TEST("maximum payloads stay inside the 1536 byte datagram budget") {
     CHECK_LT(profileBytes.size(), kMaxPacket);
     const auto configBytes = encode({1, UpdateLobbyConfig{Rules{}, 13, 2}});
     CHECK_LT(configBytes.size(), kMaxPacket);
+
+    // The longest mission list with the longest map names still fits next to a full lobby.
+    Playlist playlist;
+    for (std::size_t i = 0; i < kMaxPlaylist; ++i) {
+        MapRef map{std::string(kMaxMapName, 'M'), 1, {}, 0x3FFF};
+        map.hash[0] = static_cast<std::uint8_t>(i % kMaxPlaylistMaps);
+        CHECK(playlist.add({static_cast<std::uint8_t>(i % kCampaignLevelCount), map}));
+    }
+    CHECK_FALSE(playlist.add({0, {}}));
+    auto lobby = fullLobby();
+    lobby.map = playlist.maps[0];
+    lobby.levelIndex = 0;
+    lobby.playlist = playlist;
+    const auto listBytes = encode({1, lobby});
+    CHECK_FALSE(listBytes.empty());
+    CHECK_LE(listBytes.size(), kMaxPacket);
+}
+
+TEST("a mission list round-trips and refuses missions its maps do not have") {
+    MapRef map{"CAMP", 100, {}, 0b101};
+    map.hash[0] = 1;
+    UpdateLobbyConfig config{Rules{}, 0, 1};
+    CHECK(config.playlist.add({0, map}));
+    CHECK(config.playlist.add({4, {}}));
+    CHECK(config.playlist.add({2, map}));
+    CHECK_EQ(config.playlist.maps.size(), std::size_t{1});
+    const auto decoded = decode(encode({0, config}));
+    REQUIRE(decoded.has_value());
+    const auto& list = std::get<UpdateLobbyConfig>(decoded->message).playlist;
+    CHECK(list == config.playlist);
+    CHECK(list.at(2).map == map);
+    CHECK_FALSE(list.at(1).map.custom());
+
+    auto bad = config;
+    bad.playlist.entries[0].level = 1; // not one of the map's missions
+    CHECK(encode({0, bad}).empty());
+    bad = config;
+    bad.playlist.entries[0].map = 3; // no such map
+    CHECK(encode({0, bad}).empty());
+}
+
+TEST("the next mission follows the list, the custom campaign or the shipped campaign") {
+    LobbyState lobby;
+    lobby.levelIndex = 12;
+    CHECK_EQ(nextMission(lobby)->level, 13);
+    lobby.levelIndex = 13;
+    CHECK_FALSE(nextMission(lobby).has_value());
+    lobby.levelIndex = kAvengerLevelIndex;
+    CHECK_FALSE(nextMission(lobby).has_value());
+
+    lobby.map = {"CAMP", 100, {}, 0b1001};
+    lobby.levelIndex = 0;
+    CHECK_EQ(nextMission(lobby)->level, 3);
+    CHECK(nextMission(lobby)->map == lobby.map);
+    lobby.levelIndex = 3;
+    CHECK_FALSE(nextMission(lobby).has_value());
+
+    lobby.playlist.add({3, lobby.map});
+    lobby.playlist.add({6, {}});
+    CHECK_EQ(nextMission(lobby)->level, 6);
+    lobby.playlistIndex = 1;
+    CHECK_FALSE(nextMission(lobby).has_value());
 }
 
 DFTEST_MAIN

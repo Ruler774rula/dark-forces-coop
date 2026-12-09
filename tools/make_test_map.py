@@ -7,6 +7,8 @@ TESTMAP.gob   one-level custom map, picked from the lobby (copy it to <game>/df_
               Completing it takes everybody back to the lobby.
 TESTCAMP.gob  the same level without JEDI.LVL. Start the game with -uTESTCAMP.gob and it
               replaces mission 1, so completing it advances to mission 2.
+TESTDUO.gob   a two-mission custom campaign: the same room twice. Completing the first
+              mission carries on with the second, then everybody returns to the lobby.
 
 Layout (north is up). The player starts facing north: step BACK to finish the mission.
 
@@ -41,12 +43,12 @@ SECTORS = [
 HIDDEN = {"relay", "complete"}
 
 
-def level() -> str:
+def level(name: str = "SECBASE") -> str:
     edges = {}
     for s, (*_, points) in enumerate(SECTORS):
         for w, a in enumerate(points):
             edges[a, points[(w + 1) % len(points)]] = (s, w)
-    out = ["LEV 2.1", "LEVELNAME SECBASE", "PALETTE secbase.PAL", "MUSIC AVENGE.GMD",
+    out = ["LEV 2.1", f"LEVELNAME {name}", f"PALETTE {name}.PAL", "MUSIC AVENGE.GMD",
            "PARALLAX 1024.0000 1024.0000", f"TEXTURES {len(TEXTURES)}"]
     out += [f"  TEXTURE: {name}" for name in TEXTURES]
     out.append(f"NUMSECTORS {len(SECTORS)}")
@@ -79,7 +81,7 @@ def thing(kind, data, x, z, yaw, *body) -> str:
                         "        SEQEND"])
 
 
-def objects() -> str:
+def objects(name: str = "SECBASE") -> str:
     things = [
         thing("SPIRIT", 0, 16, 10, 0, "LOGIC:     PLAYER", "EYE:       TRUE"),
         thing("FRAME", 0, 8, 20, 0, "LOGIC:     RIFLE"),
@@ -87,7 +89,7 @@ def objects() -> str:
         thing("3D", 0, 9, 48, 0, "TYPE:      MOUSEBOT"),
         thing("SPRITE", 0, 16, 64, 180, "TYPE:      TROOP"),
     ]
-    out = ["O 1.1", "LEVELNAME SECBASE", "PODS 1", "    POD: MOUSEBOT.3DO",
+    out = ["O 1.1", f"LEVELNAME {name}", "PODS 1", "    POD: MOUSEBOT.3DO",
            "SPRS 1", "    SPR: STORMFIN.WAX",
            "FMES 2", "    FME: IST-GUNI.FME", "    FME: IMEDKIT.FME",
            "SOUNDS 0", f"OBJECTS {len(things)}", *things]
@@ -131,10 +133,19 @@ item: sector  name: complete
 
 GOALS = "GOL 1.0\r\n  GOAL: 0   TRIG: 1   # Reach the exit pad\r\n"
 
-LEVEL_LIST = ("LEVELS 1\r\n"
-              "Co-op Test,         SECBASE,   L:\\LEVELS\\SECBASE\\;L:\\LEVELS\\;"
-              "L:\\LEVELS\\BM-GEN\\;L:\\LEVELS\\PALETTES\\;L:\\LEVELS\\BM-IMPER\\;"
-              "L:\\LEVELS\\HOLDER\\\r\n")
+def level_list(*levels) -> str:
+    """JEDI.LVL: one "title, file name, search paths" line per mission."""
+    lines = [f"LEVELS {len(levels)}"]
+    lines += [f"{title + ',':<20}{name},   L:\\LEVELS\\{name}\\;L:\\LEVELS\\;L:\\LEVELS\\BM-GEN\\;"
+              f"L:\\LEVELS\\PALETTES\\;L:\\LEVELS\\BM-IMPER\\;L:\\LEVELS\\HOLDER\\"
+              for title, name in levels]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def mission(name: str):
+    return [(f"{name}.LEV", level(name)), (f"{name}.O", objects(name)),
+            (f"{name}.INF", INF.replace("LEVELNAME secbase", f"LEVELNAME {name.lower()}")),
+            (f"{name}.GOL", GOALS)]
 
 
 def gob(files) -> bytes:
@@ -151,11 +162,12 @@ def gob(files) -> bytes:
 def main() -> None:
     folder = Path(sys.argv[1] if len(sys.argv) > 1 else "build/testmap")
     folder.mkdir(parents=True, exist_ok=True)
-    files = [("SECBASE.LEV", level()), ("SECBASE.O", objects()),
-             ("SECBASE.INF", INF), ("SECBASE.GOL", GOALS)]
-    (folder / "TESTMAP.gob").write_bytes(gob([("JEDI.LVL", LEVEL_LIST), *files]))
+    files = mission("SECBASE")
+    (folder / "TESTMAP.gob").write_bytes(gob([("JEDI.LVL", level_list(("Co-op Test", "SECBASE"))), *files]))
     (folder / "TESTCAMP.gob").write_bytes(gob(files))
-    print(f"Wrote TESTMAP.gob and TESTCAMP.gob to {folder.resolve()}")
+    titles = level_list(("First Room", "SECBASE"), ("Second Room", "TALAY"))
+    (folder / "TESTDUO.gob").write_bytes(gob([("JEDI.LVL", titles), *files, *mission("TALAY")]))
+    print(f"Wrote TESTMAP.gob, TESTCAMP.gob and TESTDUO.gob to {folder.resolve()}")
 
 
 if __name__ == "__main__":

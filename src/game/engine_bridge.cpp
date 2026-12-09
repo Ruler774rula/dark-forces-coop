@@ -71,6 +71,14 @@ constexpr std::uintptr_t kLevelArrayRvas[] = {0x707920, 0x707928, 0x707930};
 constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
 constexpr char kMenuItemName[] = "df_coop_mp";
 constexpr std::uintptr_t kAutoEndMissionCheck = 0xA383C, kAutoEndMissionRecheck = 0xA3876;
+// void(id, isCredits, ...): returns once the cutscene chain starting at id has played.
+constexpr std::uintptr_t kPlayCutsceneRva = 0x073010;
+constexpr std::uint32_t kArcHammerOutro = 1450, kCredits = 1500;
+// The credits roll after the last video and are voted on separately.
+constexpr std::uintptr_t kCreditsRva = 0x06E650, kMovieInputRva = 0x072F80, kCreditsInputRva = 0x06E930;
+// u8, set by those input handlers to leave the video / the credits.
+constexpr std::uintptr_t kMovieSkipRva = 0x70E49D, kCreditsSkipRva = 0x70E49C;
+constexpr std::uint16_t kCreditsScreen = 0x8000;
 constexpr std::int32_t kGoalsCompleteMessage = 461, kOpenMenuToFinishMessage = 462;
 // Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
 constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
@@ -113,6 +121,10 @@ struct Functions {
     fn::PlayerRequestWeapon_t playerRequestWeapon{};
     fn::WeaponSetImmediate_t weaponSetImmediate{};
     fn::HudMessage_t hudMessage{};
+    void (*playCutscene)(std::uint32_t, std::uint64_t, std::uint64_t){};
+    void (*playCredits)(std::uint64_t, std::uint64_t){};
+    bool (*movieInput)(const void*){};
+    bool (*creditsInput)(const void*){};
     fn::ElevatorUpdatePosition_t elevatorUpdatePosition{};
     fn::ElevatorStartMoving_t elevatorStartMoving{};
     fn::ActorHandleMessage_t actorHandleMessage{};
@@ -465,6 +477,17 @@ public:
             hook(Text::DebugMissionEnding, f_.cvarBool, &hookCvarBool);
             hook(Text::DebugCompletionMessages, f_.hudMessage, &hookHudMessage);
         }
+        if (exactBuild_ && g_.cutscenes && g_.abortToMenu) {
+            f_.playCutscene = reinterpret_cast<decltype(f_.playCutscene)>(base_ + kPlayCutsceneRva);
+            hook(Text::DebugMissionEnding, f_.playCutscene, &hookPlayCutscene);
+            f_.playCredits = reinterpret_cast<decltype(f_.playCredits)>(base_ + kCreditsRva);
+            f_.movieInput = reinterpret_cast<decltype(f_.movieInput)>(base_ + kMovieInputRva);
+            f_.creditsInput = reinterpret_cast<decltype(f_.creditsInput)>(base_ + kCreditsInputRva);
+            hook(Text::DebugMissionEnding, f_.playCredits, &hookPlayCredits);
+            hook(Text::DebugMissionEnding, f_.movieInput, &hookMovieInput);
+            hook(Text::DebugMissionEnding, f_.creditsInput, &hookCreditsInput);
+            endingHooked_ = ok;
+        }
         if (spriteTintReady_) {
             hook(Text::DebugSpriteRegistration, f_.registerWaxCell, &hookRegisterWaxCell);
             hook(Text::DebugSpriteDecode, f_.decodeWaxCell, &hookDecodeWaxCell);
@@ -505,6 +528,31 @@ public:
         *g_.abortToMenu = 1;
         Logger::instance().write(LogLevel::info, "Returning to the main menu");
         return true;
+    }
+
+    bool playEnding() override {
+        if (installed_.empty() || loading_ || !endingHooked_ || !g_.missionCompleted || *g_.gameMode != 1) return false;
+        restoreSkips();
+        closeMenus();
+        endingPending_ = true;
+        *g_.missionCompleted = 1;
+        *g_.endMission = 1;
+        Logger::instance().write(LogLevel::info, "Playing the campaign ending");
+        return true;
+    }
+    bool endingPlaying() const override { return endingPending_.load() || endingRunning_.load(); }
+
+    Cutscene cutscene() const override { return {cutsceneId_.load(), skipRequested_.load()}; }
+    void setCutsceneVoting(bool voting) override { cutsceneVoting_ = voting; }
+    void skipCutscene() override {
+        const auto id = cutsceneId_.load();
+        if (!id || !endingHooked_) return;
+        skipGranted_ = true;
+        *reinterpret_cast<std::uint8_t*>(base_ + ((id & kCreditsScreen) ? kCreditsSkipRva : kMovieSkipRva)) = 1;
+    }
+
+    void completeMissionForTest() override {
+        if (!installed_.empty() && g_.missionCompleted && *g_.gameMode == 1) *g_.missionCompleted = 1;
     }
 
     void openMainMenu() override {
@@ -685,7 +733,9 @@ public:
                       wantAvenger ? " (AVENGER)" : "", int(skill));
         Logger::instance().write(LogLevel::info, text);
         lastDeferredWarp_ = 0;
-        const bool naturalAdvance = !wantAvenger && !avengerActive_ && g_.missionCompleted &&
+        // The engine's mission sequence only moves on a completed mission, so after a jump it
+        // no longer matches the level being played and cannot be used to advance.
+        const bool naturalAdvance = !wantAvenger && !avengerActive_ && !sequenceShifted_ && g_.missionCompleted &&
                                     *g_.missionCompleted != 0 && number == *g_.levelIndex + 1;
         armSkips(!naturalAdvance);
         closeMenus(); // an open pause menu would keep the mission from ending
@@ -694,6 +744,7 @@ public:
             // so clear missionCompleted when selecting an explicit target mission.
             if (g_.missionCompleted) *g_.missionCompleted = 0;
             f_.levelSelect(number);
+            sequenceShifted_ = true;
         }
         *g_.endMission = 1;
         return true;
@@ -1473,6 +1524,7 @@ private:
         if (!agent->name[0]) std::strcpy(agent->name, "Kyle Katarn"); // as the native start does
         agent->difficulty = skill;
         armSkips(true);
+        sequenceShifted_ = false;
         *g_.menuStartLevel = number;
         closeMenus();
         lastDeferredWarp_ = 0;
@@ -1489,7 +1541,9 @@ private:
         savedSkipBriefing_ = *g_.skipBriefing;
         savedCutscenes_ = *g_.cutscenes;
         *g_.skipBriefing = 1;
-        *g_.cutscenes = 0;
+        // Only the shipped campaign has cutscenes of its own: a custom map or the Vault
+        // level would show those of whichever mission slot it borrows.
+        if (!mapId_.empty() || avengerActive_ || (rules_ && !rules_->cutscenes)) *g_.cutscenes = 0;
         skipsArmed_ = true;
     }
     void restoreSkips() {
@@ -2000,7 +2054,8 @@ private:
             }
             // Back on the title screen with no launch pending: a request was abandoned.
             if (b.menuLaunchReady_ && *b.g_.inTitle && !*b.g_.menuStartLevel) {
-                if (b.skipsArmed_) b.restoreSkips();
+                if (b.skipsArmed_ && !b.cutsceneId_) b.restoreSkips();
+                b.endingPending_ = false;
                 if (b.avengerActive_ && !b.avengerLaunchPending_ && *b.g_.gameMode != 1) b.setAvengerSlot(false);
             }
             // In co-op, opening the native Esc pause menu or a prompt must NOT pause the world
@@ -2031,6 +2086,61 @@ private:
         // Only the two reads in the native completion task participate in the co-op vote.
         if ((caller == kAutoEndMissionCheck || caller == kAutoEndMissionRecheck) && b.inSession()) return false;
         return b.f_.cvarBool(cvar, slot);
+    }
+
+    // Publishes what is on screen while one cutscene or the credits play.
+    void watching(std::uint16_t id) {
+        skipRequested_ = false;
+        skipGranted_ = false;
+        cutsceneId_ = id;
+    }
+
+    void showCutscene(std::uint32_t id, std::uint64_t credits, std::uint64_t extra) {
+        watching(*g_.cutscenes ? static_cast<std::uint16_t>(id) : 0);
+        f_.playCutscene(id, credits, extra);
+        watching(0);
+    }
+
+    static void hookPlayCutscene(std::uint32_t id, std::uint64_t credits, std::uint64_t extra) {
+        auto& b = *g_bridge;
+        if (!b.endingPending_.load()) {
+            b.showCutscene(id, credits, extra);
+            return;
+        }
+        // Whatever the sequence was about to show, play Arc Hammer's ending and leave.
+        b.endingRunning_ = true;
+        b.endingPending_ = false;
+        b.showCutscene(kArcHammerOutro, 0, 0);
+        b.showCutscene(kCredits, 1, 0);
+        *b.g_.abortToMenu = 1;
+        b.endingRunning_ = false;
+    }
+
+    static void hookPlayCredits(std::uint64_t video, std::uint64_t type) {
+        auto& b = *g_bridge;
+        const auto outer = b.cutsceneId_.load();
+        if (outer) b.watching(static_cast<std::uint16_t>(outer | kCreditsScreen));
+        b.f_.playCredits(video, type);
+        if (outer) b.watching(outer);
+    }
+
+    // In co-op a skip button is a vote: take the engine's flag back until everyone agrees.
+    bool voteOnSkip(std::uintptr_t flagRva, bool handled) {
+        auto& flag = *reinterpret_cast<std::uint8_t*>(base_ + flagRva);
+        if (!cutsceneVoting_ || skipGranted_ || !cutsceneId_ || !flag) return handled;
+        skipRequested_ = true;
+        flag = 0;
+        return false;
+    }
+
+    static bool hookMovieInput(const void* event) {
+        auto& b = *g_bridge;
+        return b.voteOnSkip(kMovieSkipRva, b.f_.movieInput(event));
+    }
+
+    static bool hookCreditsInput(const void* event) {
+        auto& b = *g_bridge;
+        return b.voteOnSkip(kCreditsSkipRva, b.f_.creditsInput(event));
     }
 
     static void hookHudMessage(std::int32_t id) {
@@ -2475,6 +2585,10 @@ private:
 
     std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{}, coopPauseMenuOpen_{}, closeMenusPending_{};
     std::atomic<int> skippedAudioPauses_{0};
+    std::atomic<bool> endingPending_{false}, endingRunning_{false};
+    std::atomic<bool> cutsceneVoting_{false}, skipRequested_{false}, skipGranted_{false};
+    std::atomic<std::uint16_t> cutsceneId_{0};
+    bool endingHooked_{}, sequenceShifted_{};
     std::atomic_bool movedHorizontally_{};
     Language menuLanguage_{Language::english};
     std::optional<std::uint8_t> savedEndMissionHidden_;

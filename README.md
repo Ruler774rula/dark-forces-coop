@@ -19,11 +19,13 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
 ## Features
 
 - Host a LAN lobby or join through automatic discovery or direct IPv4. You can also join a match in progress.
-- Choose one of four armed characters, preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys.
+- Choose one of four armed characters, preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys and campaign cutscenes.
 - Play the full campaign, the Vault's Avenger prototype or a custom GOB map. The lobby starts the mission for everyone and can transfer a missing map from the host.
 - Share objectives, keys and world events such as doors and elevators. The mod synchronizes enemies, projectiles and explosions. Teammates appear on the TAB and PDA automaps.
 - Chat in the lobby or press **T** or **Y** in a mission. Press **Enter** to send and **Esc** to cancel. Press **F9** or **Insert** for the quick menu.
-- Press **Enter** after completing a mission to vote to continue. A unanimous vote advances immediately. When at least half the team is ready, a 30-second countdown starts. The last campaign mission, the Avenger and custom maps return the team to the lobby.
+- Press **Enter** after completing a mission to vote to continue. A unanimous vote advances immediately. When at least half the team is ready, a 30-second countdown starts. The team carries on through the campaign, a custom campaign or the host's mission list, and returns to the lobby when nothing is left. After Arc Hammer, the ending and credits play first.
+- Queue several missions with **Mission list** in the lobby: any mix of campaign missions, the Avenger and custom maps, in the order you choose.
+- Campaign cutscenes can be turned off in the lobby settings. When they play, everyone watching has to press **Enter** to skip one; a counter in the bottom right shows how many have.
 - Open the co-op pause menu while the match and audio continue. The main menus share a clean starfield and the original artwork appears on the initial title screen.
 - The mod follows the game's active language for English, Spanish, French, German and Italian. DirectX 11 uses the integrated overlay and Vulkan uses a transparent companion overlay.
 
@@ -46,7 +48,7 @@ This mod targets the Steam Windows x64 build documented in the [engine map](docs
 2. Select the map under **Custom maps** in the lobby mission dropdown.
 3. Guests who lack the map can select **Download map**. Once the transfer finishes, they can mark themselves ready.
 
-The lobby plays the first level in each GOB and returns the team to the lobby on completion. Downloads use TCP on the same port number as the game, default **27015**. The mod checks the downloaded file by SHA-256, accepts maps up to 64 MiB, and saves each download without replacing an existing map.
+A GOB with several levels is a custom campaign: pick the level to start from and the team plays on to its last one. The levels come from the GOB's `JEDI.LVL`, or from the campaign missions it replaces. A single-level map returns the team to the lobby on completion. In the mission list you can add a whole custom campaign at once; a list holds up to 32 missions from up to eight custom maps, and guests download every map they are missing. Custom maps and the Avenger play without cutscenes. Downloads use TCP on the same port number as the game, default **27015**. The mod checks the downloaded file by SHA-256, accepts maps up to 64 MiB, and saves each download without replacing an existing map.
 
 ## Build and test
 
@@ -64,7 +66,7 @@ Generate the test maps with Python.
 python tools/make_test_map.py
 ```
 
-Copy `build/testmap/TESTMAP.gob` to `df_maps/` and select **TESTMAP** in the lobby. Step backward from the spawn point to finish the mission.
+Copy `build/testmap/TESTMAP.gob` to `df_maps/` and select **TESTMAP** in the lobby. Step backward from the spawn point to finish the mission. `TESTDUO.gob` is a two-level custom campaign for testing the transition between them.
 
 Use the included bot to fill a local lobby or serve a custom map for transfer testing.
 

@@ -723,10 +723,150 @@ TEST("mission complete ready vote advances immediately when all ready, after 30s
     lobby.drive(800);
     CHECK_FALSE(lobby.host->session->view().lobby.inMatch);
     CHECK_FALSE(lobby.host->session->view().lobby.missionComplete);
+    CHECK(lobby.host->session->view().lobby.campaignEnded);
     for (const auto& c : lobby.clients) {
         CHECK_FALSE(c->session->view().lobby.inMatch);
         CHECK_FALSE(c->session->view().matchJoined);
+        CHECK(c->session->view().lobby.campaignEnded);
     }
+}
+
+TEST("a cutscene is skipped only when everyone watching it asks") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"), {}, 0, 1);
+    lobby.addClient(identity("P2"));
+    lobby.addClient(identity("P3"));
+    lobby.drive(1400);
+    auto& host = *lobby.host->session;
+    auto& second = *lobby.clients[0]->session;
+    auto& third = *lobby.clients[1]->session;
+    REQUIRE(host.startMatch(true));
+    lobby.drive(900);
+
+    const auto expect = [&](std::uint16_t cutscene, int ready, int watching) {
+        for (auto* session : {&host, &second, &third}) {
+            const auto tally = skipTally(session->view().lobby, cutscene);
+            CHECK_EQ(tally.ready, ready);
+            CHECK_EQ(tally.watching, watching);
+        }
+    };
+    CHECK(host.setCutscene(100, false));
+    CHECK(second.setCutscene(100, false));
+    CHECK(third.setCutscene(100, true));
+    lobby.drive(600);
+    expect(100, 1, 3);
+    CHECK(host.setCutscene(100, true));
+    CHECK(second.setCutscene(0, false)); // has cutscenes turned off: no longer counted
+    lobby.drive(600);
+    expect(100, 2, 2);
+
+    // It also works for the ending, which plays once the match is over.
+    REQUIRE(host.returnToLobby());
+    lobby.drive(900);
+    CHECK(host.setCutscene(1450, true));
+    CHECK(second.setCutscene(1450, true));
+    CHECK(third.setCutscene(1450, false));
+    lobby.drive(600);
+    expect(1450, 2, 3);
+}
+
+TEST("custom campaigns and mission lists chain to the end, then return to the lobby") {
+    dftest::Lobby lobby;
+    lobby.startHost(identity("Host"), {}, 0, 1);
+    lobby.addClient(identity("P2"));
+    lobby.drive(1400);
+    auto& host = *lobby.host->session;
+    auto& client = *lobby.clients[0]->session;
+    const auto finish = [&] {
+        REQUIRE(host.reportMissionComplete());
+        lobby.drive(400);
+        CHECK(host.setLobbyReady(true));
+        CHECK(client.setLobbyReady(true));
+        lobby.drive(900);
+    };
+    const auto expect = [&](std::uint8_t level, const MapRef& map) {
+        for (auto* session : {&host, &client}) {
+            CHECK(session->view().lobby.inMatch);
+            CHECK_EQ(session->view().level.levelIndex, level);
+            CHECK(session->view().level.map == map);
+        }
+    };
+    const auto expectLobby = [&] {
+        for (auto* session : {&host, &client}) {
+            CHECK_FALSE(session->view().lobby.inMatch);
+            CHECK_FALSE(session->view().lobby.campaignEnded);
+        }
+    };
+    MapRef campaign{"CAMP", 100, {}, 0b11};
+    campaign.hash[0] = 1;
+    MapRef single{"ONE", 100, {}, 0b1};
+    single.hash[0] = 2;
+
+    // A two mission custom campaign.
+    REQUIRE(host.updateLobbyConfig(Rules{}, 0, 1, campaign));
+    lobby.drive(400);
+    REQUIRE(host.startMatch(true));
+    lobby.drive(900);
+    expect(0, campaign);
+    finish();
+    expect(1, campaign);
+    finish();
+    expectLobby();
+
+    // A single custom map and the Vault level go straight back.
+    for (const auto& [level, map] : {std::pair<std::uint8_t, MapRef>{0, single}, {kAvengerLevelIndex, MapRef{}}}) {
+        REQUIRE(host.updateLobbyConfig(Rules{}, level, 1, map));
+        lobby.drive(400);
+        REQUIRE(host.startMatch(true));
+        lobby.drive(900);
+        expect(level, map);
+        finish();
+        expectLobby();
+    }
+
+    // The host's own list, in its order, with a repeated mission.
+    Playlist list;
+    list.add({0, single});
+    list.add({4, {}});
+    list.add({4, {}});
+    list.add({1, campaign});
+    REQUIRE(host.updateLobbyConfig(Rules{}, 0, 1, {}, list));
+    lobby.drive(400);
+    CHECK(client.view().lobby.playlist == list);
+    CHECK(client.view().lobby.map == single);
+    REQUIRE(host.startMatch(true));
+    lobby.drive(900);
+    expect(0, single);
+    finish();
+    expect(4, {});
+    CHECK_EQ(client.view().lobby.playlistIndex, 1);
+    // The host can also move on without waiting for a vote.
+    CHECK(requiredMaps(client.view().lobby).size() == 2);
+    finish();
+    expect(4, {});
+    CHECK_EQ(client.view().lobby.playlistIndex, 2);
+    finish();
+    expect(1, campaign);
+    finish();
+    expectLobby();
+    // Ready to play the list again from the top.
+    CHECK_EQ(host.view().lobby.playlistIndex, 0);
+    CHECK(host.view().lobby.map == single);
+
+    CHECK_FALSE(host.advanceMission()); // not in a match
+    REQUIRE(host.startMatch(true));
+    lobby.drive(900);
+    CHECK(host.advanceMission());
+    lobby.drive(900);
+    expect(4, {});
+    CHECK_EQ(client.view().lobby.playlistIndex, 1);
+
+    // A map outside the list, chosen mid-match, is still one the guests need.
+    MapRef extra{"EXTRA", 100, {}, 0b1};
+    extra.hash[0] = 9;
+    REQUIRE(host.changeLevel(0, 1, extra));
+    lobby.drive(900);
+    CHECK_EQ(requiredMaps(client.view().lobby).size(), std::size_t{3});
 }
 
 DFTEST_MAIN

@@ -22,6 +22,12 @@ void returnToMainMenu(Bridge& engine) {
     if constexpr (requires { engine.returnToMainMenu(); }) engine.returnToMainMenu();
 }
 
+template<class Bridge>
+bool playEnding(Bridge& engine) {
+    if constexpr (requires { engine.playEnding(); }) return engine.playEnding();
+    else return false;
+}
+
 bool alive(const net::PlayerState& state) { return (state.flags & net::Alive) != 0; }
 
 bool worldEvent(const net::Message& message) {
@@ -118,7 +124,11 @@ void CoopManager::tick(std::uint64_t nowMs) {
     const bool wasInMatch = view_.lobby.inMatch && view_.epoch == next.epoch;
     view_ = std::move(next);
     if (!view_.connected() || !view_.lobby.inMatch || view_.level.sessionGeneration == 0) {
-        if (wasInMatch && view_.connected() && connected_) returnToMainMenu(engine_);
+        if (wasInMatch && view_.connected() && connected_) {
+            const bool ending = view_.lobby.campaignEnded && view_.lobby.rules.cutscenes && local_.loaded && local_.mapId.empty() &&
+                                local_.levelIndex == net::kCampaignLevelCount - 1;
+            if (!ending || !playEnding(engine_)) returnToMainMenu(engine_);
+        }
         if (connected_ || generation_ != 0) shutdown();
         // Leave single player with the campaign once the custom match is over.
         if (!local_.mapId.empty() && local_.inMainMenu && !local_.loading) engine_.selectMap({}, {});
@@ -187,7 +197,7 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     const bool sameLevel = local_.loaded && local_.levelIndex == desired.levelIndex &&
                            local_.difficulty == desired.difficulty && local_.mapId == desiredMap;
     // When all mission objectives are complete on the host, open the co-op ready vote
-    // (all ready -> advance immediately; >=50% ready -> 30s countdown; last campaign level/custom/Avenger -> lobby).
+    // (all ready -> advance immediately; >=50% ready -> 30s countdown; nothing left to play -> lobby).
     if (hosting && sameLevel && ready_ && local_.missionComplete && !view_.lobby.missionComplete) {
         session_.reportMissionComplete();
     }
@@ -204,7 +214,8 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
         if (local_.loaded && !local_.loading) {
             const auto idx = local_.levelIndex;
             if (desired.map.custom()) {
-                submit(net::LevelChange{0, local_.difficulty, generation_, desired.map.name, desired.map});
+                const auto level = desired.map.has(idx) ? idx : desired.levelIndex;
+                submit(net::LevelChange{level, local_.difficulty, generation_, desired.map.name, desired.map});
             } else if (idx < net::kLevelNames.size()) {
                 submit(net::LevelChange{idx, local_.difficulty, generation_, net::kLevelNames[idx]});
             }

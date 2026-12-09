@@ -53,6 +53,7 @@ Config Config::load(const std::filesystem::path& path) {
     readInt("doomRespawn", config.rules.doomRespawn, 0, 1);
     readInt("weaponStay", config.rules.weaponStay, 0, 1);
     readInt("sharedKeys", config.rules.sharedKeys, 0, 1);
+    readInt("cutscenes", config.rules.cutscenes, 0, 1);
     readInt("respawnDelaySec", config.rules.respawnDelaySec, 0, 60);
     return config;
 }
@@ -69,7 +70,8 @@ bool Config::save(const std::filesystem::path& path) const {
         << "\nblue=" << unsigned(identity.color[2]) << "\nlastIp=" << lastIp << "\nport=" << port
         << "\nmaxPlayers=" << unsigned(rules.maxPlayers) << "\nfriendlyFire=" << rules.friendlyFire
         << "\ndoomRespawn=" << rules.doomRespawn << "\nweaponStay=" << rules.weaponStay
-        << "\nsharedKeys=" << rules.sharedKeys << "\nrespawnDelaySec=" << unsigned(rules.respawnDelaySec) << '\n';
+        << "\nsharedKeys=" << rules.sharedKeys << "\nrespawnDelaySec=" << unsigned(rules.respawnDelaySec)
+        << "\ncutscenes=" << rules.cutscenes << '\n';
     out.close();
     if (out && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     std::error_code error;

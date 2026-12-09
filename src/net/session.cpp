@@ -197,6 +197,10 @@ void CoopSession::tick(std::uint64_t nowMs) {
                                               std::holds_alternative<Disconnect>(send->message))) {
                 handleLocal(std::move(send->message));
             }
+        } else if (auto* advance = std::get_if<AdvanceCommand>(&command)) {
+            if (state_.mode == SessionMode::hosting && advance->epoch == state_.epoch &&
+                advance->generation == state_.level.sessionGeneration && state_.lobby.inMatch &&
+                nextMission(state_.lobby)) completeMissionAdvance();
         } else if (auto* mc = std::get_if<MissionCompleteCommand>(&command)) {
             if (state_.mode == SessionMode::hosting && mc->epoch == state_.epoch &&
                 mc->generation == state_.level.sessionGeneration && state_.lobby.inMatch &&
@@ -233,12 +237,15 @@ bool CoopSession::kick(std::uint8_t id, std::string reason) {
 
 bool CoopSession::setLobbyReady(bool ready) { return send(SetLobbyReady{ready}); }
 
+bool CoopSession::setCutscene(std::uint16_t cutscene, bool skip) { return send(CutsceneState{cutscene, skip}); }
+
 bool CoopSession::updateProfile(Identity identity) {
     return identityValid(identity) && send(UpdateProfile{std::move(identity)});
 }
 
-bool CoopSession::updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map) {
-    const UpdateLobbyConfig config{rules, level, difficulty, std::move(map)};
+bool CoopSession::updateLobbyConfig(Rules rules, std::uint8_t level, std::uint8_t difficulty, MapRef map,
+                                    Playlist playlist) {
+    const UpdateLobbyConfig config{rules, level, difficulty, std::move(map), std::move(playlist)};
     return !encode({0, config}).empty() && view().mode == SessionMode::hosting && send(config);
 }
 
@@ -262,6 +269,14 @@ bool CoopSession::reportMissionComplete() {
         return false;
     }
     return commands_.push(MissionCompleteCommand{published_.epoch, published_.level.sessionGeneration});
+}
+
+bool CoopSession::advanceMission() {
+    std::scoped_lock lock(viewMutex_);
+    if (published_.mode != SessionMode::hosting || !published_.lobby.inMatch || !nextMission(published_.lobby)) {
+        return false;
+    }
+    return commands_.push(AdvanceCommand{published_.epoch, published_.level.sessionGeneration});
 }
 
 bool CoopSession::changeLevel(std::uint8_t index, std::uint8_t difficulty, MapRef map) {
@@ -505,7 +520,16 @@ void CoopSession::applyLevel(LevelChange level) {
     emit(state_.level);
 }
 
-void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map) {
+void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t difficulty, MapRef map,
+                             bool campaignEnded) {
+    // Back in the lobby the mission list starts over.
+    if (!inMatch && !state_.lobby.playlist.empty()) {
+        auto first = state_.lobby.playlist.at(0);
+        index = first.level;
+        map = std::move(first.map);
+        state_.lobby.playlistIndex = 0;
+    }
+    state_.lobby.campaignEnded = campaignEnded;
     state_.lobby.inMatch = state_.matchJoined = inMatch;
     state_.lobby.levelIndex = index;
     state_.lobby.difficulty = difficulty;
@@ -528,12 +552,12 @@ void CoopSession::transition(bool inMatch, std::uint8_t index, std::uint8_t diff
 
 void CoopSession::completeMissionAdvance() {
     if (state_.mode != SessionMode::hosting || !state_.lobby.inMatch) return;
-    const bool hasNextCampaign = !state_.lobby.map.custom() &&
-        static_cast<std::size_t>(state_.lobby.levelIndex) + 1 < kCampaignLevelCount;
-    if (hasNextCampaign) {
-        transition(true, static_cast<std::uint8_t>(state_.lobby.levelIndex + 1), state_.lobby.difficulty, {});
+    if (auto next = nextMission(state_.lobby)) {
+        if (!state_.lobby.playlist.empty()) ++state_.lobby.playlistIndex;
+        transition(true, next->level, state_.lobby.difficulty, std::move(next->map));
     } else {
-        transition(false, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map);
+        const bool ended = !state_.lobby.map.custom() && state_.lobby.levelIndex == kCampaignLevelCount - 1;
+        transition(false, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map, ended);
     }
 }
 
@@ -581,6 +605,7 @@ void CoopSession::applyPlayer(const PlayerState& state) {
 
 void CoopSession::dispatch(Message message, std::uint8_t sender, bool hostSide) {
     const bool lobbyMessage = std::holds_alternative<SetLobbyReady>(message) ||
+        std::holds_alternative<CutsceneState>(message) ||
         std::holds_alternative<UpdateProfile>(message);
     if (!state_.lobby.inMatch && !lobbyMessage && !std::holds_alternative<ChatMessage>(message)) return;
     bool relay = hostSide;
@@ -597,6 +622,13 @@ void CoopSession::dispatch(Message message, std::uint8_t sender, bool hostSide) 
                     updateLobby();
                     evaluateMissionAdvance();
                 }
+            }
+            return false;
+        } else if constexpr (std::is_same_v<T, CutsceneState>) {
+            if (hostSide && sender < kMaxPlayers && state_.lobby.slots[sender].occupied) {
+                state_.lobby.slots[sender].cutscene = event.cutscene;
+                state_.lobby.slots[sender].skipCutscene = event.skip;
+                updateLobby();
             }
             return false;
         } else if constexpr (std::is_same_v<T, UpdateProfile>) {
@@ -674,7 +706,8 @@ void CoopSession::handleLocal(Message message) {
         return;
     }
     if (auto* level = std::get_if<LevelChange>(&message)) {
-        if (!hosting || level->levelIndex >= kLevelNames.size() || level->difficulty > 2) return;
+        if (!hosting || level->levelIndex >= kLevelNames.size() || level->difficulty > 2 ||
+            (level->map.custom() && !level->map.has(level->levelIndex))) return;
         if (state_.lobby.inMatch) transition(true, level->levelIndex, level->difficulty, level->map);
         else handleLocal(UpdateLobbyConfig{state_.lobby.rules, level->levelIndex, level->difficulty, level->map});
         return;
@@ -684,14 +717,19 @@ void CoopSession::handleLocal(Message message) {
             encode({0, *config}).empty()) return;
         auto& lobby = state_.lobby;
         lobby.rules = config->rules;
-        if (lobby.map != config->map) {
-            // Guests have to confirm again: they may not have the new map.
+        Mission mission{config->levelIndex, config->map};
+        if (!config->playlist.empty()) mission = config->playlist.at(0);
+        if (lobby.map != mission.map || lobby.playlist != config->playlist) {
+            // Guests have to confirm again: they may not have the new maps.
             for (std::size_t i = 1; i < kMaxPlayers; ++i) lobby.slots[i].lobbyReady = false;
-            lobby.map = state_.level.map = config->map;
         }
-        lobby.levelIndex = state_.level.levelIndex = config->levelIndex;
+        lobby.playlist = config->playlist;
+        lobby.playlistIndex = 0;
+        lobby.campaignEnded = false;
+        lobby.map = state_.level.map = mission.map;
+        lobby.levelIndex = state_.level.levelIndex = mission.level;
         lobby.difficulty = state_.level.difficulty = config->difficulty;
-        state_.level.levelName = levelTitle(config->levelIndex, config->map);
+        state_.level.levelName = levelTitle(mission.level, mission.map);
         updateLobby();
         return;
     }
@@ -699,7 +737,10 @@ void CoopSession::handleLocal(Message message) {
         if (hosting && !state_.lobby.inMatch && (start->force ||
             std::all_of(state_.lobby.slots.begin() + 1, state_.lobby.slots.end(),
                 [](const Slot& slot) { return !slot.occupied || slot.lobbyReady; }))) {
-            transition(true, state_.lobby.levelIndex, state_.lobby.difficulty, state_.lobby.map);
+            auto mission = state_.lobby.playlist.empty()
+                ? Mission{state_.lobby.levelIndex, state_.lobby.map} : state_.lobby.playlist.at(0);
+            state_.lobby.playlistIndex = 0;
+            transition(true, mission.level, state_.lobby.difficulty, std::move(mission.map));
         }
         return;
     }
@@ -709,6 +750,11 @@ void CoopSession::handleLocal(Message message) {
     }
     if (std::holds_alternative<JoinMatch>(message)) {
         if (!hosting && state_.lobby.inMatch) state_.matchJoined = true;
+        return;
+    }
+    if (std::holds_alternative<CutsceneState>(message)) {
+        if (hosting) dispatch(std::move(message), id, true);
+        else sendTo(server_, message);
         return;
     }
     if (std::holds_alternative<SetLobbyReady>(message)) {

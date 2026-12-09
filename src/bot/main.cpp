@@ -2,6 +2,7 @@
 #include "net/map_transfer.h"
 #include "net/session.h"
 
+#include <bit>
 #include <windows.h>
 
 #include <algorithm>
@@ -328,7 +329,7 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
         auto& session = bots.front()->session;
-        session.changeLevel(0, 1, chosen);
+        session.changeLevel(static_cast<std::uint8_t>(std::countr_zero(chosen.levels)), 1, chosen);
         server = std::make_unique<MapServer>(session, *library);
     } else if (!opts->host && !opts->download.empty()) {
         library = std::make_unique<df::MapLibrary>(opts->download);

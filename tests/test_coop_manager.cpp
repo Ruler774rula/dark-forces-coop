@@ -820,6 +820,30 @@ TEST("the bridge exposes the main menu state and the multiplayer callback") {
     CHECK_FALSE(rig.hostManager->local().loaded);
 }
 
+TEST("finishing Arc Hammer plays the ending on every peer, unless cutscenes are off") {
+    for (const bool cutscenes : {true, false}) {
+        Rig rig;
+        Rules rules;
+        rules.cutscenes = cutscenes;
+        rig.start(identity("Host"), rules, 13);
+        auto& client = rig.addClient(identity("C1"), 10 * one);
+        rig.drive(1300);
+        rig.startMatch();
+        REQUIRE(rig.hostEngine.snapshot.loaded);
+        const auto before = rig.hostEngine.menuReturns;
+
+        rig.hostEngine.snapshot.missionComplete = true;
+        rig.drive(600);
+        REQUIRE(rig.host->session->view().lobby.missionComplete);
+        rig.host->session->setLobbyReady(true);
+        rig.clients[0]->session->setLobbyReady(true);
+        rig.drive(900);
+        CHECK_FALSE(rig.host->session->view().lobby.inMatch);
+        for (auto* engine : {&rig.hostEngine, &client}) CHECK_EQ(engine->endings, cutscenes ? 1 : 0);
+        CHECK_EQ(rig.hostEngine.menuReturns - before, cutscenes ? 0u : 1u);
+    }
+}
+
 TEST("a custom map is mounted from the menu on every peer, then the campaign returns") {
     Rig rig;
     rig.start(identity("Host"));

@@ -34,13 +34,41 @@ using Angle = std::uint16_t;
 using Color = std::array<std::uint8_t, 3>;
 using Sha256 = std::array<std::uint8_t, 32>;
 inline constexpr std::size_t kMaxMapName = 40;
+// The host's mission list: this many missions, from this many different custom maps.
+inline constexpr std::size_t kMaxPlaylist = 32, kMaxPlaylistMaps = 8;
+inline constexpr std::uint8_t kCampaignMap = 255;
 // A custom mission (.gob). An empty name means the shipped campaign.
 struct MapRef {
     std::string name; // file name without extension
     std::uint32_t size{};
     Sha256 hash{};
+    std::uint16_t levels{1}; // bit n: the engine's mission n belongs to this map
     [[nodiscard]] bool custom() const { return !name.empty(); }
+    [[nodiscard]] bool has(std::uint8_t level) const {
+        return level < kCampaignLevelCount && (levels >> level & 1) != 0;
+    }
     bool operator==(const MapRef&) const = default;
+};
+struct Mission {
+    std::uint8_t level{};
+    MapRef map{};
+    bool operator==(const Mission&) const = default;
+};
+struct PlaylistEntry {
+    std::uint8_t level{}, map{kCampaignMap}; // index into Playlist::maps
+    bool operator==(const PlaylistEntry&) const = default;
+};
+// Missions the host chose to play one after another. Each custom map is stored once.
+struct Playlist {
+    std::vector<MapRef> maps;
+    std::vector<PlaylistEntry> entries;
+    [[nodiscard]] bool empty() const { return entries.empty(); }
+    [[nodiscard]] std::size_t size() const { return entries.size(); }
+    [[nodiscard]] Mission at(std::size_t index) const;
+    [[nodiscard]] std::vector<Mission> missions() const;
+    // False, leaving the list as it was, when it has no room left.
+    bool add(const Mission& mission);
+    bool operator==(const Playlist&) const = default;
 };
 struct Vec3 {
     Fixed x{}, y{}, z{};
@@ -52,6 +80,7 @@ struct Rules {
     std::uint8_t maxPlayers{8};
     bool friendlyFire{}, doomRespawn{true}, weaponStay{true}, sharedKeys{true};
     std::uint8_t respawnDelaySec{3};
+    bool cutscenes{true}; // the shipped campaign's, skipped only when every viewer asks
     bool operator==(const Rules&) const = default;
 };
 struct Identity {
@@ -80,6 +109,8 @@ struct Slot {
     std::uint32_t incarnation{};
     std::uint16_t health{100}, shields{}, pingMs{};
     bool lobbyReady{};
+    std::uint16_t cutscene{}; // the one this player is watching, 0 for none
+    bool skipCutscene{};
 };
 struct LobbyState {
     Rules rules;
@@ -89,7 +120,17 @@ struct LobbyState {
     MapRef map{};
     bool missionComplete{};
     std::uint8_t advanceCountdownSec{}; // 0 = inactive, 1..30 = auto-advance countdown
+    Playlist playlist{};
+    std::uint8_t playlistIndex{};
+    bool campaignEnded{}; // the last mission was completed: play the ending, then the lobby
 };
+// What follows the current mission; empty when completing it returns to the lobby.
+[[nodiscard]] std::optional<Mission> nextMission(const LobbyState& lobby);
+// How many of those watching this cutscene have asked to skip it.
+struct SkipTally { int ready{}, watching{}; };
+[[nodiscard]] SkipTally skipTally(const LobbyState& lobby, std::uint16_t cutscene);
+// The custom maps a player needs to take part in what this lobby is going to play.
+[[nodiscard]] std::vector<MapRef> requiredMaps(const LobbyState& lobby);
 struct LevelChange {
     std::uint8_t levelIndex{}, difficulty{};
     std::uint32_t sessionGeneration{};
@@ -157,16 +198,17 @@ struct ChatMessage { std::uint8_t senderId{}; std::string text; };
 struct ReadyState { bool ready{}; };
 struct SetLobbyReady { bool ready{}; };
 struct UpdateProfile { Identity identity; };
-struct UpdateLobbyConfig { Rules rules; std::uint8_t levelIndex{}, difficulty{1}; MapRef map{}; };
+struct UpdateLobbyConfig { Rules rules; std::uint8_t levelIndex{}, difficulty{1}; MapRef map{}; Playlist playlist{}; };
 struct StartMatch { bool force{}; };
 struct ReturnToLobby {};
 struct JoinMatch {};
+struct CutsceneState { std::uint16_t cutscene{}; bool skip{}; };
 
 using Message = std::variant<DiscoveryPing, DiscoveryPong, JoinRequest, JoinAccept, JoinReject,
     Disconnect, Kick, Ping, Pong, LobbyState, LevelChange, PlayerState, WorldInfEvent,
     ElevatorSync, ItemKeyGoalEvent, EnemySnapshot, EnemyDamageEvent, ProjectileSpawnEvent,
     ExplosionEvent, PlayerCombatEvent, ChatMessage, ReadyState, SetLobbyReady, UpdateProfile, UpdateLobbyConfig, StartMatch,
-    ReturnToLobby, JoinMatch>;
+    ReturnToLobby, JoinMatch, CutsceneState>;
 struct Packet {
     std::uint32_t generation{};
     Message message;

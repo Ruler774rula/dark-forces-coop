@@ -73,9 +73,12 @@ void serve(std::stop_token stop, SOCKET client, const CoopSession& session, MapL
     std::memcpy(hash.data(), request.data() + kRequest.size(), hash.size());
 
     const auto view = session.view();
-    const auto& offered = view.lobby.map;
+    MapRef offered;
+    for (const auto& map : requiredMaps(view.lobby)) {
+        if (map.hash == hash) offered = map;
+    }
     std::ifstream file;
-    if (view.mode == SessionMode::hosting && offered.custom() && offered.hash == hash) {
+    if (view.mode == SessionMode::hosting && offered.custom()) {
         if (const auto path = library.find(offered)) file.open(*path, std::ios::binary);
     }
     const std::uint32_t size = file.is_open() ? offered.size : 0;
@@ -112,7 +115,7 @@ void MapServer::run(std::stop_token stop) {
     std::list<Client> clients;
     while (!stop.stop_requested()) {
         const auto view = session_.view();
-        const bool wanted = view.mode == SessionMode::hosting && view.lobby.map.custom();
+        const bool wanted = view.mode == SessionMode::hosting && !requiredMaps(view.lobby).empty();
         if (listener && (!wanted || view.gamePort != port)) listener.close();
         if (wanted && !listener) {
             port = view.gamePort;

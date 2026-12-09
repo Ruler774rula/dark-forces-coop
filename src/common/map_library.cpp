@@ -8,6 +8,8 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <set>
+#include <sstream>
 
 namespace df {
 namespace {
@@ -151,6 +153,79 @@ bool validGob(const fs::path& path) {
     return true;
 }
 
+MapContents mapContents(const fs::path& gob) {
+    MapContents contents;
+    if (!validGob(gob)) return contents;
+    std::ifstream file(gob, std::ios::binary);
+    auto word = [&]() {
+        std::array<unsigned char, 4> b{};
+        file.read(reinterpret_cast<char*>(b.data()), 4);
+        return std::uint32_t(b[0]) | std::uint32_t(b[1]) << 8 | std::uint32_t(b[2]) << 16 | std::uint32_t(b[3]) << 24;
+    };
+    file.seekg(4);
+    file.seekg(word());
+    const auto count = word();
+    std::set<std::string> levels;
+    std::uint32_t listOffset{}, listLength{};
+    for (std::uint32_t i = 0; i < count && file; ++i) {
+        const auto offset = word(), length = word();
+        std::array<char, 14> raw{};
+        file.read(raw.data(), 13);
+        const auto name = lower(raw.data());
+        if (name == "jedi.lvl") {
+            listOffset = offset;
+            listLength = length;
+        } else if (name.size() > 4 && name.ends_with(".lev")) {
+            levels.insert(name.substr(0, name.size() - 4));
+        }
+    }
+
+    // "LEVELS <n>" and then "Title, NAME, search paths" for each mission.
+    std::vector<std::string> names;
+    if (listLength && listLength <= (64u << 10)) {
+        std::string text(listLength, '\0');
+        file.clear();
+        file.seekg(listOffset);
+        file.read(text.data(), listLength);
+        std::istringstream lines(text);
+        std::string line;
+        std::size_t wanted = 0;
+        auto trim = [](std::string value) {
+            const auto first = value.find_first_not_of(" \t\r"), last = value.find_last_not_of(" \t\r");
+            return first == std::string::npos ? std::string{} : value.substr(first, last - first + 1);
+        };
+        while (std::getline(lines, line) && (!wanted || names.size() < wanted)) {
+            line = trim(line);
+            if (!wanted) {
+                if (lower(line).starts_with("levels")) {
+                    wanted = std::min<std::size_t>(std::strtoul(line.c_str() + 6, nullptr, 10), net::kCampaignLevelCount);
+                }
+                continue;
+            }
+            const auto first = line.find(',');
+            if (first == std::string::npos) continue;
+            const auto second = line.find(',', first + 1);
+            auto title = trim(line.substr(0, first));
+            if (!net::validUtf8(title)) title.clear();
+            contents.titles.push_back(std::move(title));
+            names.push_back(lower(trim(line.substr(first + 1, second - first - 1))));
+        }
+    }
+    const bool listed = !names.empty();
+    if (!listed) {
+        names = {"secbase", "talay", "sewers", "testbase", "gromas", "dtention", "ramshed",
+                 "robotics", "narshada", "jabship", "impcity", "fuelstat", "executor", "arc"};
+    }
+    std::uint16_t mask = 0;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (levels.contains(names[i])) mask |= static_cast<std::uint16_t>(1u << i);
+    }
+    // No level of its own: play what its list names, or the first mission.
+    if (!mask) mask = listed ? static_cast<std::uint16_t>((1u << names.size()) - 1) : 1;
+    contents.levels = mask;
+    return contents;
+}
+
 MapLibrary::MapLibrary(fs::path gameDirectory) : directory_(std::move(gameDirectory)) {}
 
 void MapLibrary::refresh() {
@@ -174,17 +249,19 @@ void MapLibrary::refresh() {
             if (status) continue;
             auto& cached = cache_[path];
             if (cached.size != size || cached.time != time) {
-                cached = {size, time, std::nullopt};
+                cached = {size, time, std::nullopt, {}};
                 if (validGob(path)) {
                     if (const auto hash = sha256File(path)) {
-                        cached.ref = net::MapRef{stem, static_cast<std::uint32_t>(size), *hash};
+                        auto contents = mapContents(path);
+                        cached.ref = net::MapRef{stem, static_cast<std::uint32_t>(size), *hash, contents.levels};
+                        cached.titles = std::move(contents.titles);
                     }
                 }
             }
             if (!cached.ref) continue;
             const bool duplicate = std::any_of(found.begin(), found.end(),
                 [&](const MapEntry& entry) { return entry.ref.hash == cached.ref->hash; });
-            if (!duplicate) found.push_back({*cached.ref, path});
+            if (!duplicate) found.push_back({*cached.ref, path, cached.titles});
         }
     }
     std::sort(found.begin(), found.end(),
