@@ -239,7 +239,8 @@ TEST("protocol constants and variant completeness") {
     CHECK_EQ(kMaxPacket, std::size_t{1536});
     CHECK_EQ(kMaxName, std::size_t{32});
     CHECK_EQ(kMaxChat, std::size_t{160});
-    CHECK_EQ(kProtocolVersion, std::uint16_t{4});
+    CHECK_EQ(kProtocolVersion, std::uint16_t{DF_VERSION_CODE});
+    CHECK_GE(kProtocolVersion, std::uint16_t{300}); // 0.2.0 and older sent 3
     CHECK_EQ(kGamePort, std::uint16_t{27015});
     CHECK_EQ(kDiscoveryPort, std::uint16_t{27016});
     CHECK_EQ(kHostId, std::uint8_t{0});

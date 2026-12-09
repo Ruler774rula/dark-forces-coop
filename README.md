@@ -36,7 +36,7 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
    ```
 
 2. Launch **STAR WARS: Dark Forces Remaster** through Steam and select **Multiplayer** from the main menu. You can also open the quick menu with **F9**.
-3. Host a game and have your teammates join with the same mod build. The default game port is UDP **27015**. LAN discovery uses UDP **27016**.
+3. Host a game and have your teammates join with the same mod version: lobbies from other versions are not listed and cannot be joined. The default game port is UDP **27015**. LAN discovery uses UDP **27016**.
 
 This mod targets the Steam Windows x64 build documented in the [engine map](docs/engine-map.md). To uninstall it, remove `dxgi.dll`, `df_coop.dll`, `df_coop.ini` and `df_coop.log` from the game folder.
 
@@ -76,7 +76,7 @@ Use the included bot to fill a local lobby or serve a custom map for transfer te
 ## Source layout
 
 - `src/game/` and `src/sdk/` contain the engine bridge, co-op simulation, interpolation and native layouts.
-- `src/net/` contains protocol v4, UDP sessions and LAN discovery, plus TCP map downloads.
+- `src/net/` contains the wire protocol, UDP sessions and LAN discovery, plus TCP map downloads.
 - `src/ui/` contains the multiplayer screens, HUD and in-game asset loaders. The translations are in [`src/common/strings.inc`](src/common/strings.inc).
 - `src/proxy/` contains the DXGI loader. `src/bot/` contains the command-line test host and client.
 - `tests/` contains the CTest suites. `re/` contains analysis scripts.

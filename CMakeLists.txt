@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dark_forces_coop VERSION 0.2.0 LANGUAGES C CXX)
+project(dark_forces_coop VERSION 0.3.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_SYSTEM_PROCESSOR MATCHES "ARM|arm|aarch")
     message(FATAL_ERROR "dark-forces-coop requires Windows x64")
@@ -65,6 +65,10 @@ add_library(df_coop_core STATIC
     src/game/coop_manager.cpp
     src/game/interpolation.cpp)
 target_include_directories(df_coop_core PUBLIC "${PROJECT_SOURCE_DIR}/src")
+# Sent in every packet header, so only players on the same release find and join each other.
+math(EXPR DF_VERSION_CODE
+    "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
+target_compile_definitions(df_coop_core PUBLIC DF_VERSION_CODE=${DF_VERSION_CODE})
 target_link_libraries(df_coop_core PUBLIC ws2_32)
 df_target(df_coop_core)
 

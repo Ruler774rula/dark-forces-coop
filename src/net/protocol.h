@@ -11,7 +11,9 @@
 namespace df::net {
 inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
 inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
-inline constexpr std::uint16_t kProtocolVersion = 4, kGamePort = 27015, kDiscoveryPort = 27016;
+// The mod release (0.3.0 -> 300). Packets from any other release are ignored.
+inline constexpr std::uint16_t kProtocolVersion = DF_VERSION_CODE;
+inline constexpr std::uint16_t kGamePort = 27015, kDiscoveryPort = 27016;
 inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
 
 // Only actors with a gun and their own walking and firing frames.
