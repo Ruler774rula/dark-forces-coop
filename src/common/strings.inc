@@ -244,6 +244,7 @@ DF_TEXT(DebugEnemyMelee, "Enemy melee hook", "Ataque enemigo cuerpo a cuerpo", "
 DF_TEXT(DebugEnemySight, "Enemy sight hook", "Visión de enemigos", "Champ de vision des ennemis", "Sichtfeld der Gegner", "Visuale dei nemici")
 DF_TEXT(DebugAutomapPlayer, "Automap player hook", "Jugador en el automapa", "Joueur sur l'autocarte", "Spieler auf der Automap", "Giocatore sulla mappa")
 DF_TEXT(DebugAudioPause, "Audio pause hook", "Pausa de audio", "Mise en pause du son", "Audiopause", "Pausa audio")
+DF_TEXT(DebugSoundFileGuard, "Sound file guard", "Protección de sonidos", "Garde des fichiers son", "Schutz der Sounddateien", "Protezione dei suoni")
 DF_TEXT(DebugAudioResume, "Audio resume hook", "Reanudación de audio", "Reprise du son", "Audiofortsetzung", "Ripresa audio")
 DF_TEXT(DebugPauseInput, "Pause input hook", "Controles durante la pausa", "Commandes pendant la pause", "Eingabe im Pausenmenü", "Comandi in pausa")
 DF_TEXT(DebugTitleDraw, "Menu background hook", "Dibujo del fondo del menú", "Affichage de l'arrière-plan du menu", "Anzeige des Menühintergrunds", "Disegno dello sfondo del menu")

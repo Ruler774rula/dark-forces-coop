@@ -35,6 +35,7 @@ struct SessionView {
     std::uint64_t epoch{};
     std::uint16_t gamePort{};
     bool matchJoined{};
+    bool hostLost{}; // a client's session ended because of the host (closed, kicked, timed out)
     Endpoint server{}; // client only: where the host listens
     [[nodiscard]] bool connected() const {
         return mode == SessionMode::hosting || mode == SessionMode::client;
@@ -107,7 +108,7 @@ private:
     void logStatus(std::string status);
     void logStatus(Text key, std::string argument = {}, std::string reason = {});
     void reset();
-    void finishClient(std::string reason);
+    void finishClient(std::string reason, bool byHost = true);
     void sendTo(Endpoint endpoint, const Message& message);
     void broadcast(const Message& message, std::uint8_t exclude = kNoPlayer);
     void updateLobby();

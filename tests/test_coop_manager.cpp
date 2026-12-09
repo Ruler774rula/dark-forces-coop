@@ -761,6 +761,38 @@ TEST("a guest aborting to the main menu disconnects instead of relaunching") {
     CHECK(rig.hostEngine.hasHud("C1 left"));
 }
 
+TEST("a guest is sent back to the main menu when the host leaves, but not when it leaves itself") {
+    {
+        Rig rig;
+        rig.start(identity("Host"));
+        rig.addClient(identity("C1"), 10 * one);
+        rig.addClient(identity("C2"), 20 * one);
+        rig.drive(1300);
+        rig.startMatch();
+        REQUIRE(rig.hostEngine.snapshot.loaded);
+        for (auto* engine : {rig.clientEngines[0].get(), rig.clientEngines[1].get()}) REQUIRE(engine->snapshot.loaded);
+
+        rig.host->session->disconnect();
+        rig.drive(1500);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK_FALSE(rig.clients[i]->session->view().connected());
+            CHECK_EQ(rig.clientEngines[i]->menuReturns, 1u);
+            CHECK(rig.clientManagers[i]->local().inMainMenu);
+        }
+    }
+    {
+        Rig rig;
+        rig.start(identity("Host"));
+        rig.addClient(identity("C1"), 10 * one);
+        rig.drive(1300);
+        rig.startMatch();
+        REQUIRE(rig.clientEngines[0]->snapshot.loaded);
+        REQUIRE(rig.host->session->kick(1));
+        rig.drive(1500);
+        CHECK_EQ(rig.clientEngines[0]->menuReturns, 1u);
+    }
+}
+
 TEST("returning the session to the lobby aborts every engine to the main menu") {
     Rig rig;
     rig.start(identity("Host"));

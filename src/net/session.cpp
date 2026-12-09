@@ -348,7 +348,8 @@ void CoopSession::logStatus(Text key, std::string argument, std::string reason) 
     Logger::instance().write(LogLevel::info, state_.status);
 }
 
-void CoopSession::finishClient(std::string reason) {
+void CoopSession::finishClient(std::string reason, bool byHost) {
+    state_.hostLost = byHost && state_.mode == SessionMode::client;
     state_.mode = SessionMode::closing;
     closingAt_ = now_;
     state_.localId = kNoPlayer;
@@ -702,7 +703,7 @@ void CoopSession::handleLocal(Message message) {
     if (auto* gone = std::get_if<Disconnect>(&message)) {
         if (hosting) broadcast(*gone);
         else sendTo(server_, *gone);
-        finishClient(gone->reason);
+        finishClient(gone->reason, false);
         return;
     }
     if (auto* level = std::get_if<LevelChange>(&message)) {

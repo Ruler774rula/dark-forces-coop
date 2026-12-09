@@ -67,6 +67,9 @@ constexpr std::uint32_t kMenuOpenPanelRva = 0x177920; // exact build helper for 
 constexpr std::uintptr_t kGobSlotsRva = 0x55E3D0, kFilePathBufferRva = 0x55E410, kModLoadedRva = 0x55F119,
                          kOpenGobRva = 0x08EF20, kLoadLevelListRva = 0x07F8B0, kEngineFreeRva = 0x156B50,
                          kEngineAllocRva = 0x0A7E70, kRefreshSoundsRva = 0x0DB6A0, kVaultLevelFlagRva = 0x55F099;
+// Opens the file a cached sound names. kRefreshSoundsRva clears that name for sounds that only the
+// previous archive had, and the next level that loads such a sound then passes it a null name.
+constexpr std::uintptr_t kOpenCachedFileRva = 0x076840;
 constexpr std::uintptr_t kLevelArrayRvas[] = {0x707920, 0x707928, 0x707930};
 constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
 constexpr char kMenuItemName[] = "df_coop_mp";
@@ -125,6 +128,7 @@ struct Functions {
     void (*playCredits)(std::uint64_t, std::uint64_t){};
     bool (*movieInput)(const void*){};
     bool (*creditsInput)(const void*){};
+    void* (*openCachedFile)(const char*){};
     fn::ElevatorUpdatePosition_t elevatorUpdatePosition{};
     fn::ElevatorStartMoving_t elevatorStartMoving{};
     fn::ActorHandleMessage_t actorHandleMessage{};
@@ -487,6 +491,10 @@ public:
             hook(Text::DebugMissionEnding, f_.movieInput, &hookMovieInput);
             hook(Text::DebugMissionEnding, f_.creditsInput, &hookCreditsInput);
             endingHooked_ = ok;
+        }
+        if (exactBuild_) {
+            f_.openCachedFile = reinterpret_cast<decltype(f_.openCachedFile)>(base_ + kOpenCachedFileRva);
+            hook(Text::DebugSoundFileGuard, f_.openCachedFile, &hookOpenCachedFile);
         }
         if (spriteTintReady_) {
             hook(Text::DebugSpriteRegistration, f_.registerWaxCell, &hookRegisterWaxCell);
@@ -2099,6 +2107,13 @@ private:
         watching(*g_.cutscenes ? static_cast<std::uint16_t>(id) : 0);
         f_.playCutscene(id, credits, extra);
         watching(0);
+    }
+
+    // A cached sound whose archive is gone has a null name: report it as missing instead of letting
+    // the game's sscanf abort the process (the load code already handles a missing file).
+    static void* hookOpenCachedFile(const char* name) {
+        if (!name) return nullptr;
+        return g_bridge->f_.openCachedFile(name);
     }
 
     static void hookPlayCutscene(std::uint32_t id, std::uint64_t credits, std::uint64_t extra) {

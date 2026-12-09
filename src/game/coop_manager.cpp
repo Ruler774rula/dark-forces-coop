@@ -122,6 +122,8 @@ void CoopManager::tick(std::uint64_t nowMs) {
         if (connected_) shutdown();
     }
     const bool wasInMatch = view_.lobby.inMatch && view_.epoch == next.epoch;
+    const bool hostLost = view_.connected() && view_.mode == net::SessionMode::client && view_.epoch == next.epoch &&
+                          view_.matchJoined && !next.connected() && next.hostLost;
     view_ = std::move(next);
     if (!view_.connected() || !view_.lobby.inMatch || view_.level.sessionGeneration == 0) {
         if (wasInMatch && view_.connected() && connected_) {
@@ -129,6 +131,7 @@ void CoopManager::tick(std::uint64_t nowMs) {
                                 local_.levelIndex == net::kCampaignLevelCount - 1;
             if (!ending || !playEnding(engine_)) returnToMainMenu(engine_);
         }
+        if (hostLost && (local_.loaded || local_.loading)) returnToMainMenu(engine_);
         if (connected_ || generation_ != 0) shutdown();
         // Leave single player with the campaign once the custom match is over.
         if (!local_.mapId.empty() && local_.inMainMenu && !local_.loading) engine_.selectMap({}, {});
