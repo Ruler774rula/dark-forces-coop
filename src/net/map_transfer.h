@@ -33,7 +33,7 @@ public:
         State state{State::idle};
         MapRef map;
         std::uint32_t received{};
-        std::string error;
+        Text error{Text::None};
     };
     explicit MapDownloader(MapLibrary& library) : library_(library) {}
     ~MapDownloader();
@@ -45,7 +45,7 @@ public:
 
 private:
     void run(std::stop_token stop, Endpoint host, MapRef map);
-    void finish(State state, std::string error);
+    void finish(State state, Text error);
     MapLibrary& library_;
     mutable std::mutex mutex_;
     Status status_;

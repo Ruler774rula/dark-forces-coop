@@ -352,7 +352,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::cout << "map downloaded " << status.map.name << " " << status.received << " bytes\n";
                     if (!view.lobby.inMatch) session.setLobbyReady(true);
                 } else if (reported == MapDownloader::State::failed) {
-                    std::cout << "map download failed: " << status.error << "\n";
+                    std::cout << "map download failed: " << df::english(status.error) << "\n";
                 }
             }
         }

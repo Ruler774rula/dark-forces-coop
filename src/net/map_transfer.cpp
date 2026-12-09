@@ -172,16 +172,16 @@ MapDownloader::Status MapDownloader::status() const {
     return status_;
 }
 
-void MapDownloader::finish(State state, std::string error) {
+void MapDownloader::finish(State state, Text error) {
     std::scoped_lock lock(mutex_);
     if (state == State::done) Logger::instance().write(LogLevel::info, "Downloaded map " + status_.map.name);
-    else Logger::instance().write(LogLevel::warning, "Map download failed: " + error);
+    else Logger::instance().write(LogLevel::warning, std::string("Map download failed: ") + english(error));
     status_.state = state;
-    status_.error = std::move(error);
+    status_.error = error;
 }
 
 void MapDownloader::run(std::stop_token stop, Endpoint host, MapRef map) {
-    if (!startWinsock()) return finish(State::failed, "Sin red");
+    if (!startWinsock()) return finish(State::failed, Text::NoNetwork);
     const Socket connection(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -189,7 +189,7 @@ void MapDownloader::run(std::stop_token stop, Endpoint host, MapRef map) {
     address.sin_port = htons(host.port);
     // Non-blocking connect: a silent firewall must not stall for the OS default.
     u_long nonblocking = 1;
-    if (!connection || ioctlsocket(connection.handle, FIONBIO, &nonblocking)) return finish(State::failed, "Sin red");
+    if (!connection || ioctlsocket(connection.handle, FIONBIO, &nonblocking)) return finish(State::failed, Text::NoNetwork);
     connect(connection.handle, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
     fd_set writable, failed;
     FD_ZERO(&writable);
@@ -198,7 +198,7 @@ void MapDownloader::run(std::stop_token stop, Endpoint host, MapRef map) {
     FD_SET(connection.handle, &failed);
     timeval wait{kTimeoutMs / 1000, 0};
     if (select(0, nullptr, &writable, &failed, &wait) <= 0 || !FD_ISSET(connection.handle, &writable)) {
-        return finish(State::failed, "No se pudo conectar con el anfitrión (puerto TCP)");
+        return finish(State::failed, Text::MapConnectFailed);
     }
     nonblocking = 0;
     ioctlsocket(connection.handle, FIONBIO, &nonblocking);
@@ -210,18 +210,18 @@ void MapDownloader::run(std::stop_token stop, Endpoint host, MapRef map) {
     std::array<unsigned char, 4> header{};
     if (!sendAll(connection.handle, request.data(), request.size()) ||
         !receiveAll(connection.handle, reinterpret_cast<char*>(header.data()), header.size())) {
-        return finish(State::failed, "El anfitrión no respondió");
+        return finish(State::failed, Text::MapHostNoResponse);
     }
     std::uint32_t size{};
     for (int i = 0; i < 4; ++i) size |= std::uint32_t(header[i]) << (8 * i);
-    if (size != map.size) return finish(State::failed, "El anfitrión ya no ofrece este mapa");
+    if (size != map.size) return finish(State::failed, Text::MapNoLongerOffered);
 
     std::error_code error;
     std::filesystem::create_directories(library_.downloadDirectory(), error);
     const auto partial = library_.downloadDirectory() / (toHex(map.hash).substr(0, 16) + ".part");
     {
         std::ofstream file(partial, std::ios::binary | std::ios::trunc);
-        if (!file) return finish(State::failed, "No se pudo escribir en la carpeta df_maps");
+        if (!file) return finish(State::failed, Text::MapWriteFailed);
         std::vector<char> buffer(kChunk);
         std::uint32_t received{};
         while (received < size) {
@@ -230,14 +230,14 @@ void MapDownloader::run(std::stop_token stop, Endpoint host, MapRef map) {
             if (got <= 0 || !file.write(buffer.data(), got)) {
                 file.close();
                 std::filesystem::remove(partial, error);
-                return finish(State::failed, "Descarga interrumpida");
+                return finish(State::failed, Text::MapInterrupted);
             }
             received += static_cast<std::uint32_t>(got);
             std::scoped_lock lock(mutex_);
             status_.received = received;
         }
     }
-    if (!library_.install(partial, map)) return finish(State::failed, "El archivo recibido no es válido");
+    if (!library_.install(partial, map)) return finish(State::failed, Text::MapInvalid);
     finish(State::done, {});
 }
 } // namespace df::net

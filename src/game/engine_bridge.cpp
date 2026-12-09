@@ -12,10 +12,13 @@
 //              is decided by the host, which sees it land on the remote player proxy.
 #include "game/engine_interface.h"
 
+#include "common/localization.h"
 #include "common/logger.h"
 #include "common/pattern_scanner.h"
+#include "game/sprite_tint.h"
 #include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
+#include "sdk/df_sprite_offsets.h"
 #include "ui/game_assets.h"
 
 #include <windows.h>
@@ -45,6 +48,7 @@ namespace df::game {
 namespace {
 namespace fn = sdk::fn;
 namespace menu = sdk::menu;
+namespace sprite = sdk::sprite;
 using sdk::fixed16_16;
 using sdk::RSector;
 using sdk::RWall;
@@ -66,8 +70,8 @@ constexpr std::uintptr_t kGobSlotsRva = 0x55E3D0, kFilePathBufferRva = 0x55E410,
 constexpr std::uintptr_t kLevelArrayRvas[] = {0x707920, 0x707928, 0x707930};
 constexpr std::size_t kJabbasShip = 9; // the engine disarms the player there on purpose
 constexpr char kMenuItemName[] = "df_coop_mp";
-constexpr char kMenuItemLabel[] = "Multijugador";
-constexpr char kMenuItemHint[] = "Jugar en cooperativo LAN (hasta 8 jugadores)"; // UTF-8
+constexpr std::uintptr_t kAutoEndMissionCheck = 0xA383C, kAutoEndMissionRecheck = 0xA3876;
+constexpr std::int32_t kGoalsCompleteMessage = 461, kOpenMenuToFinishMessage = 462;
 // Sizes of the two functions whose PlayerApplyDamage calls are not enemy melee.
 constexpr std::uintptr_t kPlayerTaskSize = 1944, kPlayerMovementSize = 6330;
 
@@ -122,6 +126,11 @@ struct Functions {
     menu::fn::MenuPanelRebuild_t menuRebuild{};
     menu::fn::MenuCloseAll_t menuCloseAll{};
     menu::fn::TitleDraw_t titleDraw{};
+    menu::fn::VoiceLanguageCode_t voiceLanguageCode{};
+    menu::fn::CvarBool_t cvarBool{};
+    sprite::RegisterCell_t registerWaxCell{};
+    sprite::DecodeCell_t decodeWaxCell{};
+    sprite::ReadFile_t readGameFile{};
     // optional native TAB/PDA automap draw functions
     fn::AutomapDrawPlayer_t automapDrawPlayer{};
     fn::AutomapDrawLine_t automapDrawLine{};
@@ -149,6 +158,7 @@ struct Globals {
     std::int16_t* playerYaw{};
     sdk::SafeSpot** safeSpot{};
     char *filePath{}, *hudText{};
+    const std::uint8_t* levelPalette{};
     std::uint32_t* hudExpire{};
     std::int32_t *hudPriority{}, *hudDirty{};
     sdk::Allocator** elevators{};
@@ -258,6 +268,13 @@ bool linksListen(sdk::Allocator* links, std::uint32_t event) {
 class EngineBridge;
 EngineBridge* g_bridge{};
 
+struct WaxTint {
+    net::Color color;
+    std::array<std::uint8_t, 256> indices;
+    std::uint64_t paletteHash;
+};
+thread_local const WaxTint* activeWaxTint{};
+
 class EngineBridge final : public IEngineBridge {
 public:
     EngineBridge(GameTick onTick, void* context) : onTick_(onTick), context_(context) {}
@@ -270,8 +287,8 @@ public:
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base_);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base_ + dos->e_lfanew);
         exactBuild_ = nt->FileHeader.TimeDateStamp == sdk::kPeTimestamp;
-        status_.push_back({"Game build", exactBuild_,
-            exactBuild_ ? "Matches the analysed executable" : "Different executable: struct offsets unverified"});
+        status_.push_back({english(Text::DebugGameBuild), exactBuild_,
+            exactBuild_ ? Text::DebugBuildMatch : Text::DebugOtherBuild, Text::DebugGameBuild});
 
         const PatternScanner scanner = PatternScanner::mainText();
         bool complete = true;
@@ -282,7 +299,7 @@ public:
             const bool ok = match && (!exactBuild_ || address == base_ + p.rva);
             if (!ok) address = 0;
             out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(address);
-            status_.push_back({p.name, ok, ok ? "Resolved" : match ? "Resolved to an unexpected RVA" : "Signature missing"});
+            status_.push_back({p.name, ok, ok ? Text::DebugResolved : match ? Text::DebugUnexpectedRva : Text::DebugSignatureMissing});
             complete &= ok;
         };
         unsigned globals = 0, failedGlobals = 0;
@@ -299,7 +316,7 @@ public:
             if (!address) {
                 ++failedGlobals;
                 complete = false;
-                status_.push_back({p.name, false, "Global signature missing"});
+                status_.push_back({p.name, false, Text::DebugGlobalSignatureMissing});
             }
         };
 
@@ -390,19 +407,20 @@ public:
         resolveMenu(scanner); // optional: never affects `complete`
         resolveAutomap(scanner); // optional: never affects `complete`
         resolveLivePause(scanner); // optional: never affects `complete`
-        status_.push_back({"Engine globals", failedGlobals == 0,
-            std::to_string(globals - failedGlobals) + " of " + std::to_string(globals) + " resolved"});
+        resolveSpriteTint(scanner);
+        status_.push_back({english(Text::DebugGlobals), failedGlobals == 0,
+            Text::DebugGlobalsResolved, Text::DebugGlobals, globals - failedGlobals, globals});
 
         if (!complete) {
             // A partial hook set would desynchronise peers or crash: stay passive.
-            status_.push_back({"Co-op hooks", false, "Disabled: unresolved symbols"});
+            status_.push_back({english(Text::DebugCoopHooks), false, Text::DebugUnresolvedSymbols, Text::DebugCoopHooks});
             Logger::instance().write(LogLevel::error, "Jedi engine bindings incomplete; hooks not installed");
             return false;
         }
 
         g_bridge = this;
         bool ok = true;
-        auto hook = [&](const char* name, auto& target, auto detour) {
+        auto hook = [&](Text title, auto& target, auto detour) {
             auto* address = reinterpret_cast<void*>(target);
             void* original{};
             const bool created = MH_CreateHook(address, reinterpret_cast<void*>(detour), &original) == MH_OK;
@@ -411,43 +429,52 @@ public:
                 installed_.push_back(address);
             }
             ok &= created && MH_QueueEnableHook(address) == MH_OK;
-            status_.push_back({name, created, created ? "Hooked" : "MinHook create failed"});
+            status_.push_back({english(title), created, created ? Text::DebugHooked : Text::DebugHookCreateFailed, title});
         };
         playerTaskStart_ = reinterpret_cast<std::uintptr_t>(f_.playerTask);
         movementStart_ = reinterpret_cast<std::uintptr_t>(f_.playerUpdateMovement);
         damageFuncAddress_ = reinterpret_cast<std::uintptr_t>(f_.actorDamageFunc);
-        hook("Hook: menu tick", f_.kexGameTick, &hookKexGameTick);
-        hook("Hook: game tick", f_.playerUpdateMovement, &hookPlayerUpdateMovement);
-        hook("Hook: level load", f_.levelLoad, &hookLevelLoad);
-        hook("Hook: level cleanup", f_.missionCleanup, &hookMissionCleanup);
-        hook("Hook: sector triggers", f_.sectorSendMessage, &hookSectorSendMessage);
-        hook("Hook: wall triggers", f_.wallSendMessage, &hookWallSendMessage);
-        hook("Hook: mission goals", f_.missionGoalComplete, &hookMissionGoalComplete);
-        hook("Hook: damage and pickups", f_.objectSendMessage, &hookObjectSendMessage);
-        hook("Hook: object free", f_.objectFree, &hookObjectFree);
-        hook("Hook: projectiles", f_.projectileCreate, &hookProjectileCreate);
-        hook("Hook: explosions", f_.effectSpawn, &hookEffectSpawn);
-        hook("Hook: player damage", f_.playerApplyDamage, &hookPlayerApplyDamage);
-        hook("Hook: death menu", f_.respawnFromMenu, &hookRespawnFromMenu);
-        hook("Hook: enemy ranged attack", f_.actorAttack, &hookActorAttack);
-        hook("Hook: enemy melee attack", f_.actorAttack2, &hookActorAttack2);
-        hook("Hook: enemy sight", f_.actorIsPlayerVisible, &hookActorIsPlayerVisible);
+        hook(Text::DebugMenuTick, f_.kexGameTick, &hookKexGameTick);
+        hook(Text::DebugGameTick, f_.playerUpdateMovement, &hookPlayerUpdateMovement);
+        hook(Text::DebugLevelLoad, f_.levelLoad, &hookLevelLoad);
+        hook(Text::DebugLevelCleanup, f_.missionCleanup, &hookMissionCleanup);
+        hook(Text::DebugSectorTriggers, f_.sectorSendMessage, &hookSectorSendMessage);
+        hook(Text::DebugWallTriggers, f_.wallSendMessage, &hookWallSendMessage);
+        hook(Text::DebugMissionGoals, f_.missionGoalComplete, &hookMissionGoalComplete);
+        hook(Text::DebugDamagePickups, f_.objectSendMessage, &hookObjectSendMessage);
+        hook(Text::DebugObjectFree, f_.objectFree, &hookObjectFree);
+        hook(Text::DebugProjectiles, f_.projectileCreate, &hookProjectileCreate);
+        hook(Text::DebugExplosions, f_.effectSpawn, &hookEffectSpawn);
+        hook(Text::DebugPlayerDamage, f_.playerApplyDamage, &hookPlayerApplyDamage);
+        hook(Text::DebugDeathMenu, f_.respawnFromMenu, &hookRespawnFromMenu);
+        hook(Text::DebugEnemyRanged, f_.actorAttack, &hookActorAttack);
+        hook(Text::DebugEnemyMelee, f_.actorAttack2, &hookActorAttack2);
+        hook(Text::DebugEnemySight, f_.actorIsPlayerVisible, &hookActorIsPlayerVisible);
         if (automapReady_ && f_.automapDrawPlayer) {
-            hook("Hook: automap player", f_.automapDrawPlayer, &hookAutomapDrawPlayer);
+            hook(Text::DebugAutomapPlayer, f_.automapDrawPlayer, &hookAutomapDrawPlayer);
         }
         if (livePauseReady_) {
-            hook("Hook: audio pause", f_.audioPauseAll, &hookAudioPauseAll);
-            hook("Hook: audio resume", f_.audioResumeAll, &hookAudioResumeAll);
-            hook("Hook: pause input gate", f_.playerReadInput, &hookPlayerReadInput);
+            hook(Text::DebugAudioPause, f_.audioPauseAll, &hookAudioPauseAll);
+            hook(Text::DebugAudioResume, f_.audioResumeAll, &hookAudioResumeAll);
+            hook(Text::DebugPauseInput, f_.playerReadInput, &hookPlayerReadInput);
         }
         if (titleBgReady_ && f_.titleDraw) {
-            hook("Hook: menu background", f_.titleDraw, &hookTitleDraw);
+            hook(Text::DebugTitleDraw, f_.titleDraw, &hookTitleDraw);
+        }
+        if (exactBuild_ && f_.cvarBool) {
+            hook(Text::DebugMissionEnding, f_.cvarBool, &hookCvarBool);
+            hook(Text::DebugCompletionMessages, f_.hudMessage, &hookHudMessage);
+        }
+        if (spriteTintReady_) {
+            hook(Text::DebugSpriteRegistration, f_.registerWaxCell, &hookRegisterWaxCell);
+            hook(Text::DebugSpriteDecode, f_.decodeWaxCell, &hookDecodeWaxCell);
+            hook(Text::DebugSpriteTextureRead, f_.readGameFile, &hookReadGameFile);
         }
         ok &= MH_ApplyQueued() == MH_OK;
         if (!ok) {
             Logger::instance().write(LogLevel::error, "MinHook failed; removing engine hooks");
             uninstallHooks();
-            status_.push_back({"Co-op hooks", false, "MinHook failed"});
+            status_.push_back({english(Text::DebugCoopHooks), false, Text::DebugHookFailed, Text::DebugCoopHooks});
             return false;
         }
         Logger::instance().write(LogLevel::info, "Jedi engine hooks installed");
@@ -516,7 +543,7 @@ public:
         const auto input = *g_.inputBits;
         const bool firing = !dead && (input & kInputFire);
         p.flags = static_cast<std::uint8_t>(net::InLevel | (dead ? 0 : net::Alive) | (firing ? net::Firing : 0));
-        const bool moving = std::abs(std::int64_t(*g_.velX)) + std::abs(std::int64_t(*g_.velZ)) > kOne;
+        const bool moving = movedHorizontally_.load(std::memory_order_relaxed);
         p.animState = dead ? AnimDead : firing ? AnimShoot : (input & (1u << sdk::InputBit::kCrouch)) ? AnimCrouch :
             moving ? AnimWalk : AnimIdle;
         return s;
@@ -704,7 +731,7 @@ public:
         if (!sector) return 0;
         SecObject* obj = f_.objectAllocate();
         if (!obj) return 0;
-        f_.objectSetWax(obj, waxes_[sprite]);
+        f_.objectSetWax(obj, playerWax(sprite, visual.identity.color));
         obj->entityFlags = kProxyFlags;
         obj->worldWidth = kPlayerRadius;
         obj->worldHeight = kPlayerHeight;
@@ -733,6 +760,12 @@ public:
         const bool alive = (state.flags & net::Alive) != 0;
         if (alive && state.health < remote.health) remote.painUntil = now + 48;
         remote.health = state.health;
+        if (remote.identity.color != visual.identity.color || remote.identity.sprite != visual.identity.sprite) {
+            if (const auto sprite = pickWax(visual.identity.sprite); sprite >= 0) {
+                obj->asset = playerWax(sprite, visual.identity.color);
+                remote.sprite = static_cast<std::uint8_t>(sprite);
+            }
+        }
         remote.identity = visual.identity;
         remote.alive = alive;
         if (alive) remote.diedAt = 0;
@@ -752,9 +785,10 @@ public:
         else if (state.animState == AnimWalk) anim = 0;
         const sdk::Wax* wax = waxes_[remote.sprite];
         int frames = waxFrames(wax, anim);
+        const bool holdIdleFrame = anim == 5 && frames == 0;
         if (!frames) frames = waxFrames(wax, anim = 0);
         if (frames) {
-            const auto step = (alive ? now : now - remote.diedAt) / 18; // 8 frames per second
+            const auto step = holdIdleFrame ? 0u : (alive ? now : now - remote.diedAt) / 18; // 8 fps
             obj->anim = anim;
             obj->frame = static_cast<std::int32_t>(alive ? step % frames : std::min<std::uint32_t>(step, frames - 1));
         }
@@ -890,7 +924,7 @@ public:
         if (event.kind == net::ItemKind::Key) {
             if (!localRecipient) return;
             if (auto* byte = keyByte(event.id)) *byte = 1;
-            showHudMessage("A teammate found a key");
+            showHudMessage(tr(Text::KeyFound));
         } else if (event.kind == net::ItemKind::Goal) {
             if (event.id < 0 || event.id >= 20 || g_.goals[event.id]) return;
             const int group = event.id / 10, index = event.id % 10;
@@ -900,7 +934,7 @@ public:
             if (group == 1 && collectObjective(index) && *g_.completeSector) {
                 f_.sectorSendMessage(*g_.completeSector, sdk::Msg::kTrigger, nullptr, 0);
             }
-            showHudMessage("Objective complete");
+            showHudMessage(tr(Text::ObjectiveComplete));
         }
         // Weapon stay is resolved locally in the pickup hook; nothing to apply here.
     }
@@ -1108,7 +1142,7 @@ public:
         f_.playerSetSector(sector);
         *g_.invulnUntilTick = *g_.curTick + 0x1B0;
         f_.weaponSetImmediate(*g_.curWeapon);
-        showHudMessage("You have respawned");
+        showHudMessage(tr(Text::Respawned));
     }
 
 private:
@@ -1177,7 +1211,28 @@ private:
         if (levelReady() && deferred_.size() < 512) deferred_.push_back(std::move(action));
     }
 
-    // ---- menu and mission launch -------------------------------------------
+    // ---- optional engine features -----------------------------------------
+    void resolveSpriteTint(const PatternScanner& scanner) {
+        if (!exactBuild_) return;
+        const auto address = [&](const sdk::Pattern& pattern) {
+            const auto* match = scanner.findUnique(pattern.ida);
+            return reinterpret_cast<std::uintptr_t>(match) == base_ + pattern.rva ? match : nullptr;
+        };
+        f_.registerWaxCell = reinterpret_cast<sprite::RegisterCell_t>(address(sprite::RegisterCell));
+        f_.decodeWaxCell = reinterpret_cast<sprite::DecodeCell_t>(address(sprite::DecodeCell));
+        f_.readGameFile = reinterpret_cast<sprite::ReadFile_t>(address(sprite::ReadFile));
+        const auto* match = scanner.findUnique(sprite::LevelPalette.ida);
+        if (reinterpret_cast<std::uintptr_t>(match) == base_ + sprite::LevelPalette.matchRva) {
+            const auto palette = sdk::resolveData(match, sprite::LevelPalette);
+            if (palette == base_ + sprite::LevelPalette.rva) {
+                g_.levelPalette = reinterpret_cast<const std::uint8_t*>(palette);
+            }
+        }
+        spriteTintReady_ = f_.registerWaxCell && f_.decodeWaxCell && f_.readGameFile && g_.levelPalette;
+        status_.push_back({english(Text::DebugSpriteTint), spriteTintReady_,
+                           spriteTintReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugSpriteTint});
+    }
+
     void resolveMenu(const PatternScanner& scanner) {
         // Strict: unlike the gameplay globals, a mismatch only costs one menu feature.
         auto code = [&](auto& out, const sdk::Pattern& p) {
@@ -1213,6 +1268,10 @@ private:
 
         data(g_.pistol, menu::data::g_pistolOwned);
         data(g_.abortToMenu, menu::data::g_abortToMenu);
+        if (exactBuild_) {
+            code(f_.voiceLanguageCode, menu::pat::VoiceLanguageCode);
+            code(f_.cvarBool, menu::pat::CvarBool);
+        }
 
         bool titleBg = code(f_.titleDraw, menu::pat::TitleDraw);
         titleBg &= data(g_.rhi, menu::data::g_rhi);
@@ -1222,9 +1281,9 @@ private:
         menuButtonReady_ = button && exactBuild_;
         menuLaunchReady_ = launch && exactBuild_;
         titleBgReady_ = titleBg && launch && exactBuild_;
-        status_.push_back({"Main menu button", menuButtonReady_, menuButtonReady_ ? "Resolved" : "Disabled"});
-        status_.push_back({"Menu mission launch", menuLaunchReady_, menuLaunchReady_ ? "Resolved" : "Disabled"});
-        status_.push_back({"Menu background", titleBgReady_, titleBgReady_ ? "Resolved (clean menus)" : "Disabled"});
+        status_.push_back({english(Text::DebugMainMenuButton), menuButtonReady_, menuButtonReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugMainMenuButton});
+        status_.push_back({english(Text::DebugMenuMissionLaunch), menuLaunchReady_, menuLaunchReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugMenuMissionLaunch});
+        status_.push_back({english(Text::DebugMenuBackground), titleBgReady_, titleBgReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugMenuBackground});
     }
 
     void resolveLivePause(const PatternScanner& scanner) {
@@ -1247,8 +1306,8 @@ private:
         ok &= optData(g_.playerFrozen, sdk::data::g_playerFrozen);
         ok &= optData(g_.promptCount, sdk::data::g_promptCount);
         livePauseReady_ = ok;
-        status_.push_back({"Co-op live pause & audio", livePauseReady_,
-                           livePauseReady_ ? "Resolved (simulation & audio stay live)" : "Disabled"});
+        status_.push_back({english(Text::DebugLivePause), livePauseReady_,
+                           livePauseReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugLivePause});
     }
 
     void resolveAutomap(const PatternScanner& scanner) {
@@ -1285,7 +1344,7 @@ private:
         ok &= optData(g_.mapLayer, sdk::data::g_mapLayer);
         ok &= optData(g_.mapZoom, sdk::data::g_mapZoom);
         automapReady_ = ok;
-        status_.push_back({"TAB automap markers", automapReady_, automapReady_ ? "Resolved (native)" : "Disabled"});
+        status_.push_back({english(Text::DebugAutomapMarkers), automapReady_, automapReady_ ? Text::DebugResolved : Text::DebugDisabled, Text::DebugAutomapMarkers});
     }
 
     void publishAutomap(bool clear = false) {
@@ -1380,11 +1439,14 @@ private:
         std::memcpy(pal, savedPal.data(), savedPal.size());
     }
 
-    // KEX menu functions belong to the main thread.
+    // KEX menu functions belong to the main thread: from any other one, leave it to its next tick.
     void closeMenus() {
-        if (menuLaunchReady_ && mainThread_ == GetCurrentThreadId() && (*g_.menuCurrent || *g_.menuNext)) {
-            f_.menuCloseAll(true);
+        if (!menuLaunchReady_) return;
+        if (mainThread_ != GetCurrentThreadId()) {
+            closeMenusPending_.store(true, std::memory_order_release);
+            return;
         }
+        if (*g_.menuCurrent || *g_.menuNext) f_.menuCloseAll(true);
     }
 
     bool deferWarp(int number) {
@@ -1455,6 +1517,7 @@ private:
         if (!menuButtonReady_) return;
         std::byte* panel = *g_.mainMenuPanel;
         if (!panel) return;
+        const auto language = gameLanguage();
         const auto read = [panel](std::size_t offset) -> auto& {
             return *reinterpret_cast<std::uint32_t*>(panel + offset);
         };
@@ -1466,7 +1529,17 @@ private:
                 const char* name = entries[i].item
                     ? *reinterpret_cast<const char* const*>(entries[i].item + menu::kItemNameData) : nullptr;
                 if (!name) continue;
-                if (std::strcmp(name, kMenuItemName) == 0) return; // already there
+                if (std::strcmp(name, kMenuItemName) == 0) {
+                    if (menuLanguage_ != language) {
+                        auto* item = entries[i].item;
+                        const auto* label = text(Text::Multiplayer, language);
+                        const auto* hint = text(Text::MainMenuHint, language);
+                        f_.kexStrAssign(item + menu::kItemLabel, label, std::strlen(label));
+                        f_.kexStrAssign(item + menu::kItemHint, hint, std::strlen(hint));
+                        menuLanguage_ = language;
+                    }
+                    return;
+                }
                 if (std::strcmp(name, "start") == 0) start = i;
             }
         }
@@ -1476,7 +1549,7 @@ private:
             return;
         }
 
-        std::byte* item = buildMenuItem();
+        std::byte* item = buildMenuItem(language);
         if (!item) {
             menuButtonReady_ = false;
             return;
@@ -1486,18 +1559,47 @@ private:
         std::rotate(entries + wanted, entries + added, entries + added + 1);
         if (read(menu::kPanelSelected) >= wanted) ++read(menu::kPanelSelected);
         f_.menuRebuild(panel);
-        Logger::instance().write(LogLevel::info, "Added MULTIJUGADOR to the main menu");
+        menuLanguage_ = language;
+        Logger::instance().write(LogLevel::info, "Added Multiplayer to the main menu");
     }
 
-    std::byte* buildMenuItem() {
+    // Hide the native advance action while a completed co-op mission is still running.
+    void syncPauseMenu() {
+        if (!exactBuild_ || !g_.mainMenuPanel || !g_.missionCompleted) return;
+        std::byte* panel = g_.mainMenuPanel[(menu::kPauseMenuPanelId - menu::kMainMenuPanelId) *
+                                            static_cast<int>(menu::kPanelSlotStride)];
+        if (!panel || *reinterpret_cast<std::int32_t*>(panel + menu::kPanelId) != menu::kPauseMenuPanelId) return;
+        const auto count = *reinterpret_cast<std::uint32_t*>(panel + menu::kPanelCount);
+        auto* entries = *reinterpret_cast<menu::PanelEntry**>(panel + menu::kPanelItems);
+        if (!entries || count > 32) return;
+        const bool hide = inSession() && *g_.gameMode == 1 && *g_.missionCompleted != 0;
+        if (!hide && !savedEndMissionHidden_) return;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::byte* item = entries[i].item;
+            const char* name = item ? *reinterpret_cast<const char* const*>(item + menu::kItemNameData) : nullptr;
+            if (name && std::strcmp(name, "endMission") == 0) {
+                auto& hidden = *reinterpret_cast<std::uint8_t*>(item + menu::kItemHidden);
+                if (hide) {
+                    if (!savedEndMissionHidden_) savedEndMissionHidden_ = hidden;
+                    hidden = 1;
+                } else {
+                    hidden = *savedEndMissionHidden_;
+                    savedEndMissionHidden_.reset();
+                }
+                return;
+            }
+        }
+    }
+
+    std::byte* buildMenuItem(Language language) {
         alignas(16) std::byte storage[menu::kTemplateSize]{};
         f_.menuItemInit(storage);
         const auto assign = [&](std::size_t offset, const char* text) {
             f_.kexStrAssign(storage + offset, text, std::strlen(text));
         };
         assign(menu::kTemplateName, kMenuItemName);
-        assign(menu::kTemplateLabel, kMenuItemLabel);
-        assign(menu::kTemplateHint, kMenuItemHint);
+        assign(menu::kTemplateLabel, text(Text::Multiplayer, language));
+        assign(menu::kTemplateHint, text(Text::MainMenuHint, language));
         const auto build = **reinterpret_cast<menu::fn::MenuItemTemplateBuild_t**>(storage);
         std::byte* item = build(storage);
         f_.menuItemDestroy(storage);
@@ -1520,7 +1622,7 @@ private:
             std::scoped_lock lock(g_bridge->callbackMutex_);
             callback = g_bridge->openMultiplayer_;
         }
-        Logger::instance().write(LogLevel::info, callback ? "MULTIJUGADOR selected" : "MULTIJUGADOR: no handler");
+        Logger::instance().write(LogLevel::info, callback ? "Multiplayer selected" : "Multiplayer: no handler");
         if (!callback) return;
         try {
             callback(); // never let an exception unwind into the engine
@@ -1706,9 +1808,33 @@ private:
     }
 
     // ---- level lifetime ----------------------------------------------------
+    sdk::Wax* playerWax(int spriteIndex, net::Color color) {
+        auto* stock = waxes_[spriteIndex];
+        if (!spriteTintReady_ || color == kUntinted) return stock;
+
+        const auto [entry, added] = tintedWaxes_.try_emplace({spriteIndex, color}, stock);
+        if (!added) return entry->second;
+        // The native texture cache can outlive a level. Include the palette in
+        // the key so a classic sprite never reuses another level's remap.
+        const SpritePalette palette(g_.levelPalette, 256 * 3);
+        std::uint64_t paletteHash = 14695981039346656037ull;
+        for (const auto byte : palette) paletteHash = (paletteHash ^ byte) * 1099511628211ull;
+        const WaxTint tint{color, spritePaletteRemap(palette, color), paletteHash};
+        const std::string previousPath(g_.filePath);
+        if (f_.fileResolve(net::kSprites[spriteIndex], "spr\\", g_.filePath) & 0xFF) {
+            activeWaxTint = &tint;
+            auto* wax = f_.waxLoad();
+            activeWaxTint = nullptr;
+            if (wax) entry->second = wax;
+        }
+        std::memcpy(g_.filePath, previousPath.c_str(), previousPath.size() + 1);
+        return entry->second;
+    }
+
     void clearLevel() {
         tablesBuilt_ = false;
         waxes_.fill(nullptr);
+        tintedWaxes_.clear();
         enemies_.clear();
         enemyByObject_.clear();
         targets_.clear();
@@ -1725,7 +1851,6 @@ private:
         events_.clear();
         pendingWeapon_ = -1;
         startSector_ = -1;
-        missionCompleteNotified_ = false;
         coopPauseMenuOpen_.store(false, std::memory_order_release);
         skippedAudioPauses_.store(0, std::memory_order_release);
         publishAutomap(true);
@@ -1836,10 +1961,6 @@ private:
             for (const auto& [obj, shot] : pending_) publishShot(shot);
             pending_.clear();
             if (pendingWeapon_ >= 0) f_.playerRequestWeapon(std::exchange(pendingWeapon_, -1));
-            if (g_.missionCompleted && *g_.missionCompleted && !missionCompleteNotified_) {
-                missionCompleteNotified_ = true;
-                if (inSession()) showHudMessage("MISION COMPLETADA - PULSA ENTER CUANDO ESTES LISTO");
-            }
             if (const int req = pendingAutomapOpen_.exchange(-1, std::memory_order_acq_rel);
                 req >= 0 && automapReady_ && exactBuild_) {
                 const bool wantOpen = (req != 0);
@@ -1864,7 +1985,13 @@ private:
         auto& b = *g_bridge;
         b.mainThread_ = GetCurrentThreadId();
         if (!b.installed_.empty() && !b.loading_) {
+            if (b.closeMenusPending_.exchange(false, std::memory_order_acq_rel)) b.closeMenus();
+            if (b.f_.voiceLanguageCode && b.menuLaunchReady_ &&
+                (*b.g_.inTitle || *b.g_.menuCurrent || *b.g_.menuNext)) {
+                setGameLanguage(languageFromCode(b.f_.voiceLanguageCode()));
+            }
             if (*b.g_.gameMode != 1) b.ensureMenuButton();
+            b.syncPauseMenu();
             if (b.openMainMenuPending_.exchange(false, std::memory_order_acq_rel) && b.exactBuild_ &&
                 *b.g_.gameMode != 1) {
                 using OpenPanel_t = void (*)(std::int32_t);
@@ -1896,6 +2023,49 @@ private:
             b.mainTick();
         }
         return b.f_.kexGameTick(self);
+    }
+
+    static bool hookCvarBool(const void* cvar, std::uint32_t slot) {
+        auto& b = *g_bridge;
+        const auto caller = DF_RETURN_ADDRESS() - b.base_;
+        // Only the two reads in the native completion task participate in the co-op vote.
+        if ((caller == kAutoEndMissionCheck || caller == kAutoEndMissionRecheck) && b.inSession()) return false;
+        return b.f_.cvarBool(cvar, slot);
+    }
+
+    static void hookHudMessage(std::int32_t id) {
+        auto& b = *g_bridge;
+        if ((id == kGoalsCompleteMessage || id == kOpenMenuToFinishMessage) && b.inSession()) return;
+        b.f_.hudMessage(id);
+    }
+
+    static void hookRegisterWaxCell(const char* key, const char* path, const sdk::Wax* wax, sdk::WaxCell* cell) {
+        auto& b = *g_bridge;
+        if (!activeWaxTint) return b.f_.registerWaxCell(key, path, wax, cell);
+        const auto& tint = *activeWaxTint;
+        char variantKey[1100];
+        std::snprintf(variantKey, sizeof variantKey, "dfcoop_%02X%02X%02X_%016llX_%s",
+                      unsigned(tint.color[0]), unsigned(tint.color[1]), unsigned(tint.color[2]),
+                      static_cast<unsigned long long>(tint.paletteHash), key);
+        b.f_.registerWaxCell(variantKey, path, wax, cell);
+    }
+
+    static void hookDecodeWaxCell(sprite::IndexedImage* image, const sdk::Wax* wax, const sdk::WaxCell* cell) {
+        g_bridge->f_.decodeWaxCell(image, wax, cell);
+        if (!activeWaxTint || !image->pixels || image->width <= 0 || image->height <= 0) return;
+        const auto count = std::size_t(image->width) * image->height;
+        if (count > image->size) return;
+        for (std::size_t i = 0; i < count; ++i) image->pixels[i] = activeWaxTint->indices[image->pixels[i]];
+    }
+
+    static std::size_t hookReadGameFile(void* file, std::uint8_t* buffer, std::size_t size) {
+        auto& b = *g_bridge;
+        const auto caller = DF_RETURN_ADDRESS() - b.base_;
+        const auto read = b.f_.readGameFile(file, buffer, size);
+        if (activeWaxTint && caller == sprite::kReadHdPixelsReturn && read == size) {
+            tintSpriteRgba({buffer, size}, activeWaxTint->color);
+        }
+        return read;
     }
 
     static void hookAudioPauseAll() {
@@ -2035,8 +2205,16 @@ private:
     }
 
     static void hookPlayerUpdateMovement() {
-        g_bridge->f_.playerUpdateMovement();
-        g_bridge->gameTick();
+        auto& b = *g_bridge;
+        const auto* before = b.levelReady() ? b.player() : nullptr;
+        const auto origin = before ? before->pos : sdk::Vec3Fx{};
+        b.f_.playerUpdateMovement();
+        const auto* after = b.levelReady() ? b.player() : nullptr;
+        const bool moved = before && before == after &&
+            (std::abs(std::int64_t(after->pos.x) - origin.x) +
+             std::abs(std::int64_t(after->pos.z) - origin.z) > kOne / 256);
+        b.movedHorizontally_.store(moved, std::memory_order_relaxed);
+        b.gameTick();
     }
 
     static std::uint64_t hookLevelLoad(const char* name, void* unused) {
@@ -2295,13 +2473,17 @@ private:
     std::vector<void*> installed_;
     std::vector<HookStatus> status_;
 
-    std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{}, coopPauseMenuOpen_{};
+    std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{}, coopPauseMenuOpen_{}, closeMenusPending_{};
     std::atomic<int> skippedAudioPauses_{0};
+    std::atomic_bool movedHorizontally_{};
+    Language menuLanguage_{Language::english};
+    std::optional<std::uint8_t> savedEndMissionHidden_;
     std::atomic<int> pendingAutomapOpen_{-1};
     std::atomic<std::int32_t> pendingAutomapZoom_{0};
     std::atomic<DWORD> gameThread_{}; // set only while gameTick runs
     std::atomic<DWORD> mainThread_{}; // KEX main thread, from its tick
     bool menuButtonReady_{}, menuLaunchReady_{}, titleBgReady_{}, automapReady_{}, livePauseReady_{};
+    bool spriteTintReady_{};
     void *cleanTitleRhi_{}, *cleanTitleRhiOwner_{};
     bool cleanTitleRhiFailed_{};
     mutable std::mutex automapMutex_;
@@ -2321,8 +2503,9 @@ private:
     int lastDeferredWarp_{};
 
     // per level
-    bool tablesBuilt_{}, generatorsParked_{}, missionCompleteNotified_{};
+    bool tablesBuilt_{}, generatorsParked_{};
     std::array<sdk::Wax*, net::kSprites.size()> waxes_{};
+    std::map<std::pair<int, net::Color>, sdk::Wax*> tintedWaxes_;
     std::vector<Enemy> enemies_;
     std::unordered_map<const SecObject*, std::uint32_t> enemyByObject_;
     std::vector<EntityHandle> targets_; // by enemy id; 0 = the local player

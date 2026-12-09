@@ -54,6 +54,7 @@ endfunction()
 
 add_library(df_coop_core STATIC
     src/common/config.cpp
+    src/common/localization.cpp
     src/common/logger.cpp
     src/common/map_library.cpp
     src/common/pattern_scanner.cpp

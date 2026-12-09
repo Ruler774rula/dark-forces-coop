@@ -1,5 +1,6 @@
 #include "game/coop_manager.h"
 
+#include "common/localization.h"
 #include "common/logger.h"
 #include "common/map_library.h"
 
@@ -88,8 +89,8 @@ void CoopManager::reconcilePlayers() {
         const auto& slot = view_.lobby.slots[id];
         const auto incarnation = slot.occupied ? slot.incarnation : 0;
         if (auto& [known, name] = roster_[id]; known != incarnation && local_.loaded) {
-            if (known) engine_.showHudMessage(name + " left");
-            if (incarnation) engine_.showHudMessage(slot.identity.name + " joined");
+            if (known) engine_.showHudMessage(formatText(Text::HudPlayerLeft, name.c_str()));
+            if (incarnation) engine_.showHudMessage(formatText(Text::HudPlayerJoined, slot.identity.name.c_str()));
             known = incarnation;
             name = slot.identity.name;
         }

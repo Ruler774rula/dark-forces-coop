@@ -31,7 +31,28 @@ bool sameItem(const ItemKeyGoalEvent& a, const ItemKeyGoalEvent& b) {
     return a.kind == ItemKind::Key || a.kind == ItemKind::Goal ||
         (a.sectorId == b.sectorId && a.objIndex == b.objIndex);
 }
+Text reasonKey(std::string_view reason) {
+    constexpr std::array keys{Text::SessionClosed, Text::ReliableTimeout, Text::LobbyFull, Text::JoinTimeout,
+        Text::HostTimeout, Text::ConnectionTimeout, Text::RemovedByHost, Text::LeftSession,
+        Text::HostClosedLobby, Text::ReturnedToMainMenu};
+    for (const auto key : keys) {
+        if (reason == english(key)) return key;
+    }
+    // Versions before localization sent these three reasons in Spanish.
+    for (const auto key : {Text::RemovedByHost, Text::LeftSession, Text::HostClosedLobby}) {
+        if (reason == text(key, Language::spanish)) return key;
+    }
+    return Text::None;
+}
 } // namespace
+
+std::string SessionView::localizedStatus() const {
+    if (statusKey == Text::None) return status;
+    const auto key = reasonKey(statusReason);
+    const auto language = gameLanguage();
+    const auto* detail = key == Text::None ? statusReason.c_str() : text(key, language);
+    return formatText(language, statusKey, statusArgument.c_str(), detail);
+}
 
 std::uint64_t monotonicMilliseconds() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -53,12 +74,12 @@ bool CoopSession::host(std::uint16_t port, Identity identity, Rules rules, std::
     lobby.difficulty = difficulty;
     if (!port || !identityValid(identity) || level >= kLevelNames.size() || difficulty > 2 ||
         encode({0, lobby}).empty()) {
-        logStatus("Invalid host settings");
+        logStatus(Text::HostSettingsInvalid);
         publish();
         return false;
     }
     if (!transport_.open(port)) {
-        logStatus("Could not bind game UDP port " + std::to_string(port));
+        logStatus(Text::BindGamePort, std::to_string(port));
         publish();
         return false;
     }
@@ -72,7 +93,7 @@ bool CoopSession::host(std::uint16_t port, Identity identity, Rules rules, std::
     state_.lobby.slots[kHostId] = {true, false, true, std::move(identity), ++nextIncarnation_};
     state_.lobby.slots[kHostId].lobbyReady = true;
     applyLevel({level, difficulty, 1, kLevelNames[level]});
-    logStatus(discoveryOpen_ ? "Hosting LAN session" : "Hosting via direct IP (discovery bind failed)");
+    logStatus(discoveryOpen_ ? Text::HostingLan : Text::HostingDirect);
     publish();
     return true;
 }
@@ -80,7 +101,7 @@ bool CoopSession::host(std::uint16_t port, Identity identity, Rules rules, std::
 bool CoopSession::join(Endpoint host, Identity identity) {
     stop();
     if (!host.port || !host.ip || !identityValid(identity) || !transport_.open(0)) {
-        logStatus("Could not start client with the supplied endpoint or identity");
+        logStatus(Text::StartClientFailed);
         publish();
         return false;
     }
@@ -90,7 +111,7 @@ bool CoopSession::join(Endpoint host, Identity identity) {
     identity_ = std::move(identity);
     joinNonce_ = ++nextNonce_;
     state_.mode = SessionMode::joining;
-    logStatus("Joining " + toString(server_));
+    logStatus(Text::JoiningAddress, toString(server_));
     publish();
     return true;
 }
@@ -99,7 +120,7 @@ bool CoopSession::discover() {
     stop();
     discoveryOpen_ = discovery_->bind(0, true);
     state_.mode = discoveryOpen_ ? SessionMode::browsing : SessionMode::idle;
-    if (!discoveryOpen_) logStatus("Could not open LAN discovery socket");
+    if (!discoveryOpen_) logStatus(Text::DiscoverySocketFailed);
     publish();
     return discoveryOpen_;
 }
@@ -284,16 +305,32 @@ void CoopSession::publish() {
 void CoopSession::emit(const Message& message) {
     if (const auto* chat = std::get_if<ChatMessage>(&message)) {
         const auto& slot = state_.lobby.slots[chat->senderId];
-        const auto name = slot.occupied ? slot.identity.name : "Player " + std::to_string(chat->senderId);
-        state_.chat.push_back({name, chat->text, slot.identity.color, now_});
+        const auto name = slot.occupied ? slot.identity.name : std::string{};
+        state_.chat.push_back({name, chat->text, slot.identity.color, now_, chat->senderId});
         if (state_.chat.size() > 100) state_.chat.pop_front();
     }
     pendingEvents_.push_back({state_.level.sessionGeneration, now_, message, state_.epoch});
 }
 
 void CoopSession::logStatus(std::string status) {
+    const auto key = reasonKey(status);
+    if (key != Text::None) {
+        logStatus(key);
+        return;
+    }
     Logger::instance().write(LogLevel::info, status);
     state_.status = std::move(status);
+    state_.statusKey = Text::None;
+    state_.statusArgument.clear();
+    state_.statusReason.clear();
+}
+
+void CoopSession::logStatus(Text key, std::string argument, std::string reason) {
+    state_.status = formatText(Language::english, key, argument.c_str(), reason.c_str());
+    state_.statusKey = key;
+    state_.statusArgument = std::move(argument);
+    state_.statusReason = std::move(reason);
+    Logger::instance().write(LogLevel::info, state_.status);
 }
 
 void CoopSession::finishClient(std::string reason) {
@@ -348,13 +385,13 @@ void CoopSession::admit(Endpoint endpoint, const JoinRequest& request) {
     sendTo(endpoint, state_.level);
     updateLobby();
     for (const auto& item : persistentItems_) sendTo(endpoint, item);
-    logStatus(request.identity.name + " joined slot " + std::to_string(id));
+    logStatus(Text::PlayerJoined, request.identity.name, std::to_string(id));
     if (state_.lobby.inMatch && state_.lobby.missionComplete) evaluateMissionAdvance();
 }
 
 void CoopSession::remove(std::uint8_t id, std::string reason, bool sendKick) {
     if (sendKick) sendTo(members_[id]->endpoint, Kick{reason});
-    logStatus(state_.lobby.slots[id].identity.name + " left: " + reason);
+    logStatus(Text::PlayerLeft, state_.lobby.slots[id].identity.name, reason);
     transport_.retire(members_[id]->endpoint, now_);
     members_[id].reset();
     playerSeqs_[id].reset();
@@ -405,7 +442,7 @@ void CoopSession::handleClient(Packet packet) {
             state_.localId = accept->playerId;
             state_.mode = SessionMode::client;
             members_[kHostId] = Member{server_, now_, now_, 0};
-            logStatus("Connected in slot " + std::to_string(state_.localId));
+            logStatus(Text::ConnectedSlot, std::to_string(state_.localId));
         }
         return;
     }
@@ -821,9 +858,15 @@ void CoopSession::timers() {
     } else if (state_.mode == SessionMode::client && now_ - members_[kHostId]->lastSeen >= kTimeout) {
         finishClient("Host connection timed out");
     } else if (state_.mode == SessionMode::closing && now_ - closingAt_ >= 1800) {
-        const auto reason = state_.status;
+        auto status = std::move(state_.status);
+        const auto key = state_.statusKey;
+        auto argument = std::move(state_.statusArgument);
+        auto reason = std::move(state_.statusReason);
         reset();
-        state_.status = reason;
+        state_.status = std::move(status);
+        state_.statusKey = key;
+        state_.statusArgument = std::move(argument);
+        state_.statusReason = std::move(reason);
         discoveryOpen_ = discovery_->bind(0, true);
         if (discoveryOpen_) state_.mode = SessionMode::browsing;
     }

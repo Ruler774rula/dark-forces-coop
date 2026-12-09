@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/localization.h"
 #include "net/protocol.h"
 
 #include <filesystem>
@@ -37,7 +38,13 @@ struct EnemyTarget {
 };
 struct EnemyTargetAssignment { std::uint32_t enemyNetId{}; EnemyTarget target; };
 struct RespawnLocation { net::Vec3 pos; std::int32_t sectorId{-1}; };
-struct HookStatus { std::string name; bool resolved{}; std::string detail; };
+struct HookStatus {
+    std::string name;
+    bool resolved{};
+    Text detail{};
+    Text title{Text::None};
+    unsigned resolvedCount{}, totalCount{};
+};
 struct AutomapMarker {
     std::uint8_t playerId{};
     net::Identity identity;

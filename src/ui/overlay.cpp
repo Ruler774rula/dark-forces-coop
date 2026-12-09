@@ -3,6 +3,7 @@
 
 #include "common/config.h"
 #include "common/logger.h"
+#include "common/localization.h"
 #include "common/map_library.h"
 #include "common/thread_queue.h"
 #include "game/coop_manager.h"
@@ -65,20 +66,29 @@ constexpr ImU32 kNativeTitleTint = IM_COL32(100, 100, 100, 255); // exact 140080
 constexpr ImU32 kNativeLegendBg = IM_COL32(0, 0, 0, 240);        // opaque enough to prevent native bar ghosting
 constexpr float kNativeLegendRatio = 40.0f / 444.444458f;        // exact bar height ratio in 1402343c0
 constexpr double kMenuTransitionSec = 0.250;                     // exact menu_transitionTime = 250ms
-constexpr std::array kCharacters{
-    "Comando", "Crix Madine", "Boba Fett", "Soldado de asalto",
-    "Oficial imperial", "Ree-Yees", "Bossk", "Guardia gamorreano"
+constexpr std::array kCharacterLabels{
+    Text::Commando, Text::CrixMadine, Text::BobaFett, Text::Stormtrooper,
+    Text::ImperialOfficer, Text::ReeYees, Text::Bossk, Text::GamorreanGuard
 };
-constexpr std::array kMissions{
-    "Base secreta", "Talay: base Tak", "Ciudad de Anoat", "Centro de investigación",
-    "Minas de Gromas", "Centro de detención", "Ramsees Hed", "Fábrica de robótica",
-    "Nar Shaddaa", "Nave de Jabba", "Ciudad Imperial", "Estación de combustible",
-    "Executor", "Arc Hammer", "El Vengador"
+constexpr std::array kMissionLabels{
+    Text::SecretBase, Text::Talay, Text::Anoat, Text::ResearchFacility,
+    Text::Gromas, Text::DetentionCenter, Text::RamseesHed, Text::RoboticsFacility,
+    Text::NarShaddaa, Text::JabbasShip, Text::ImperialCity, Text::FuelStation,
+    Text::Executor, Text::ArcHammer, Text::Avenger
 };
-static_assert(kMissions.size() == net::kLevelNames.size());
-constexpr std::array kDifficulty{"Fácil", "Medio", "Difícil"};
+static_assert(kMissionLabels.size() == net::kLevelNames.size());
+static_assert(kCharacterLabels.size() == net::kSprites.size());
+constexpr std::array kDifficultyLabels{Text::Easy, Text::Medium, Text::Hard};
 
-// GPU backbuffer snapshot used to render KEX's Menu_Transition scanline distortion smoothly.
+template<std::size_t N>
+std::array<const char*, N> translatedLabels(const std::array<Text, N>& labels) {
+    std::array<const char*, N> translated{};
+    const auto language = gameLanguage();
+    std::transform(labels.begin(), labels.end(), translated.begin(),
+                   [language](Text label) { return text(label, language); });
+    return translated;
+}
+
 struct TransitionBuffer {
     ComPtr<ID3D11Texture2D> prevTex, lastTex;
     ComPtr<ID3D11ShaderResourceView> prevSrv, lastSrv;
@@ -164,7 +174,7 @@ bool inMainMenu(const Snapshot& local) {
 }
 
 std::string missionTitle(std::uint8_t index, const net::MapRef& map) {
-    return map.custom() ? "Mapa: " + map.name : std::string(kMissions[index]);
+    return map.custom() ? formatText(Text::MapTitle, map.name.c_str()) : tr(kMissionLabels[index]);
 }
 
 ImTextureID textureId(const GameTexture& texture) {
@@ -1156,8 +1166,8 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
         const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground;
-        if (ImGui::Begin("##entrada multijugador", nullptr, flags)) {
-            if (ImGui::Button("MULTIJUGADOR LAN", {185, 42})) openMultiplayer();
+        if (ImGui::Begin("##multiplayer_entry", nullptr, flags)) {
+            if (ImGui::Button(tr(Text::MultiplayerLanUpper), {185, 42})) openMultiplayer();
             fallbackHovered_ = ImGui::IsItemHovered();
         }
         ImGui::End();
@@ -1536,36 +1546,36 @@ private:
         const bool hosting = view.mode == net::SessionMode::hosting;
         ImGui::BeginDisabled(view.connected() || view.mode == net::SessionMode::joining ||
                              view.mode == net::SessionMode::closing);
-        ImGui::InputText("Nombre", name_, sizeof(name_));
-        ImGui::InputInt("Puerto", &hostPort_);
+        ImGui::InputText(tr(Text::Name), name_, sizeof(name_));
+        ImGui::InputInt(tr(Text::Port), &hostPort_);
         int maxPlayers = config_.rules.maxPlayers;
-        if (ImGui::SliderInt("Máx. jugadores", &maxPlayers, 2, static_cast<int>(net::kMaxPlayers))) {
+        if (ImGui::SliderInt(tr(Text::MaxPlayers), &maxPlayers, 2, static_cast<int>(net::kMaxPlayers))) {
             config_.rules.maxPlayers = static_cast<std::uint8_t>(maxPlayers);
         }
         int sprite = config_.identity.sprite;
-        if (ImGui::Combo("Personaje", &sprite, kCharacters.data(), static_cast<int>(kCharacters.size()))) {
+        if (ImGui::Combo(tr(Text::Character), &sprite, translatedLabels(kCharacterLabels).data(), static_cast<int>(kCharacterLabels.size()))) {
             config_.identity.sprite = static_cast<std::uint8_t>(sprite);
         }
-        ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs);
-        ImGui::SeparatorText("Ajustes de sala");
-        ImGui::Checkbox("Fuego amigo", &config_.rules.friendlyFire);
-        ImGui::Checkbox("Respawn estilo Doom", &config_.rules.doomRespawn);
-        ImGui::Checkbox("Conservar armas", &config_.rules.weaponStay);
-        ImGui::Checkbox("Llaves compartidas", &config_.rules.sharedKeys);
+        ImGui::ColorEdit3(tr(Text::CustomColor), &tint_.x, ImGuiColorEditFlags_NoInputs);
+        ImGui::SeparatorText(tr(Text::RoomSettings));
+        ImGui::Checkbox(tr(Text::FriendlyFire), &config_.rules.friendlyFire);
+        ImGui::Checkbox(tr(Text::DoomRespawn), &config_.rules.doomRespawn);
+        ImGui::Checkbox(tr(Text::WeaponStay), &config_.rules.weaponStay);
+        ImGui::Checkbox(tr(Text::SharedKeys), &config_.rules.sharedKeys);
         int delay = config_.rules.respawnDelaySec;
-        if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d sec")) {
+        if (ImGui::SliderInt(tr(Text::RespawnDelay), &delay, 0, 60, tr(Text::Seconds))) {
             config_.rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
         }
-        if (!hosting && ImGui::Button("Hospedar partida")) hostLobby(local);
+        if (!hosting && ImGui::Button(tr(Text::HostGame))) hostLobby(local);
         ImGui::EndDisabled();
-        if (hosting && ImGui::Button("Cerrar sala")) session_.disconnect("Host stopped the lobby");
+        if (hosting && ImGui::Button(tr(Text::CloseLobby))) session_.disconnect(english(Text::HostClosedLobby));
     }
 
     void join(net::Endpoint endpoint, std::string address) {
         readProfile();
         config_.lastIp = std::move(address);
         config_.port = endpoint.port;
-        connectError_.clear();
+        connectError_ = Text::None;
         if (session_.join(endpoint, config_.identity)) {
             setScreen(OverlayScreen::ServerBrowser);
             session_.startWorker();
@@ -1576,13 +1586,13 @@ private:
     void sessionTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
         const bool host = view.mode == net::SessionMode::hosting;
         if (!view.connected()) {
-            ImGui::TextDisabled("Hospeda una sala o únete a una para ver jugadores y chat.");
+            ImGui::TextDisabled(tr(Text::LobbyEmptyHelp));
             return;
         }
         ImGui::TextColored(kAmber, "%s", missionTitle(view.level.levelIndex, view.level.map).c_str());
         if (local.loaded && local.missionComplete) {
             ImGui::SameLine();
-            ImGui::TextColored(kCyan, "OBJETIVOS COMPLETADOS");
+            ImGui::TextColored(kCyan, tr(Text::ObjectivesComplete));
         }
         if (host) {
             if (selectedEpoch_ != view.level.sessionGeneration) {
@@ -1593,7 +1603,7 @@ private:
             ImGui::SetNextItemWidth(220.0f);
             missionCombo("##map-select", selectedLevel_, selectedCustom_);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Cambiar mapa")) {
+            if (ImGui::SmallButton(tr(Text::ChangeMap))) {
                 session_.changeLevel(selectedLevel_, view.level.difficulty, selectedCustom_);
             }
             ImGui::SameLine();
@@ -1604,22 +1614,22 @@ private:
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.36f, 0.08f, 1.0f});
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.72f, 0.48f, 0.11f, 1.0f});
             }
-            if (ImGui::SmallButton("Siguiente misión >>") && hasNext) {
+            if (ImGui::SmallButton(tr(Text::NextMissionButton)) && hasNext) {
                 const auto nextIdx = static_cast<std::uint8_t>(view.level.levelIndex + 1);
                 session_.changeLevel(nextIdx, view.level.difficulty);
             }
             if (local.loaded && local.missionComplete) ImGui::PopStyleColor(2);
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::SmallButton("Sincronizar misión")) {
+            if (ImGui::SmallButton(tr(Text::SyncMission))) {
                 session_.changeLevel(view.level.levelIndex, view.level.difficulty, view.level.map);
             }
         } else {
             ImGui::SameLine();
-            if (ImGui::SmallButton("Salir de la sala")) session_.disconnect();
+            if (ImGui::SmallButton(tr(Text::LeaveLobby))) session_.disconnect();
         }
         if (ImGui::BeginTable("roster", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            for (const auto* label : {"ID", "Nombre", "Personaje", "Vida / escudo", "Ping", "Estado", "Cargado", ""}) {
+            for (const auto* label : {"ID", tr(Text::Name), tr(Text::Character), tr(Text::HealthShields), "Ping", tr(Text::Status), tr(Text::Loaded), ""}) {
                 ImGui::TableSetupColumn(label);
             }
             ImGui::TableHeadersRow();
@@ -1629,19 +1639,19 @@ private:
                 ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<unsigned>(id));
                 ImGui::TableNextColumn();
                 if (!slot.occupied) {
-                    ImGui::TextDisabled("Libre");
+                    ImGui::TextDisabled(tr(Text::OpenSlot));
                     continue;
                 }
                 ImGui::TextColored(color(slot.identity.color), "%s", slot.identity.name.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(kCharacters[slot.identity.sprite]);
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(tr(kCharacterLabels[slot.identity.sprite]));
                 ImGui::TableNextColumn(); ImGui::Text("%u / %u", unsigned(slot.health), unsigned(slot.shields));
                 ImGui::TableNextColumn(); ImGui::Text("%u ms", unsigned(slot.pingMs));
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.alive ? "Vivo" : "Muerto");
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.ready ? "Sí" : "No");
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.alive ? tr(Text::Alive) : tr(Text::Dead));
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.ready ? tr(Text::Yes) : tr(Text::No));
                 ImGui::TableNextColumn();
                 if (host && id != 0) {
                     ImGui::PushID(static_cast<int>(id));
-                    if (ImGui::SmallButton("Expulsar")) session_.kick(static_cast<std::uint8_t>(id));
+                    if (ImGui::SmallButton(tr(Text::Kick))) session_.kick(static_cast<std::uint8_t>(id));
                     ImGui::PopID();
                 }
             }
@@ -1650,7 +1660,7 @@ private:
         if (ImGui::BeginChild("chat", {0, 136}, ImGuiChildFlags_Borders)) {
             const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 3;
             for (const auto& line : view.chat) {
-                ImGui::TextColored(color(line.color), "%s", line.name.c_str());
+                ImGui::TextColored(color(line.color), "%s", chatName(line).c_str());
                 ImGui::SameLine();
                 ImGui::TextWrapped("%s", line.text.c_str());
             }
@@ -1658,7 +1668,7 @@ private:
         }
         ImGui::EndChild();
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::InputTextWithHint("##session_chat", "Escribe un mensaje · Enter para enviar", chat_, sizeof(chat_),
+        if (ImGui::InputTextWithHint("##session_chat", tr(Text::ChatHint), chat_, sizeof(chat_),
                                      ImGuiInputTextFlags_EnterReturnsTrue) &&
             chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
             chat_[0] = 0;
@@ -1797,9 +1807,11 @@ private:
         }
 
         ImFont* font = assets.button ? assets.button : ImGui::GetFont();
-        const float fontSize = font->FontSize;
         const char* hash = std::strstr(label, "##");
         const std::string visible = hash ? std::string(label, hash) : std::string(label);
+        const auto natural = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, visible.c_str());
+        const float inset = focused ? 28.0f : 8.0f;
+        const float fontSize = font->FontSize * std::min(1.0f, std::max(16.0f, w - inset * 2) / std::max(1.0f, natural.x));
         const auto ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, visible.c_str());
         const ImVec2 textPos{pos.x + (w - ts.x) * 0.5f, pos.y + (h - ts.y) * 0.5f};
         const ImU32 textCol = IM_COL32(255, 255, 255, alphaByte);
@@ -1875,31 +1887,31 @@ private:
 
     const char* hubHint(const net::SessionView& view) const {
         if (view.connected()) {
-            return hubSelected_ == 0 ? "Vuelve a tu sala cooperativa LAN activa"
-                                     : "Regresa al menú principal de Dark Forces";
+            return hubSelected_ == 0 ? tr(Text::ResumeLobbyHelp)
+                                     : tr(Text::MainMenuHelp);
         }
-        if (hubSelected_ == 0) return "¡Crea una sala cooperativa LAN para hasta 8 jugadores!";
-        if (hubSelected_ == 1) return "Explora salas en red local o conéctate mediante IP directa";
-        return "Regresa al menú principal de Dark Forces";
+        if (hubSelected_ == 0) return tr(Text::HostHelp);
+        if (hubSelected_ == 1) return tr(Text::JoinHelp);
+        return tr(Text::MainMenuHelp);
     }
 
     void hub(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets, float scale) {
         struct Entry { const char* label; int action; };
         std::vector<Entry> items;
         if (view.connected()) {
-            items.push_back({"Abrir sala", 0});
-            items.push_back({"Volver al menú", 3});
+            items.push_back({tr(Text::OpenLobby), 0});
+            items.push_back({tr(Text::BackToMenu), 3});
         } else {
-            items.push_back({"Hospedar partida", 1});
-            items.push_back({"Unirse a partida", 2});
-            items.push_back({"Volver al menú", 3});
+            items.push_back({tr(Text::HostGame), 1});
+            items.push_back({tr(Text::JoinGame), 2});
+            items.push_back({tr(Text::BackToMenu), 3});
         }
         const int count = static_cast<int>(items.size());
         hubSelected_ = std::clamp(hubSelected_, 0, count - 1);
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_S)) hubSelected_ = (hubSelected_ + 1) % count;
         if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_W)) hubSelected_ = (hubSelected_ + count - 1) % count;
 
-        // Pixel-matched to native Menú principal (10_main_menu_multijugador.png at 1920x1080):
+        // Pixel-matched to the native main menu (10_main_menu_multijugador.png at 1920x1080):
         // rowH = 62px, 0px row gap, left = 111px, right = 33px, top = 135px, Rebel icon = 34x41 (1.2x CRT).
         const auto area = ImGui::GetContentRegionAvail();
         const float rowH = std::clamp(62.0f * scale, 34.0f, 92.0f);
@@ -1949,7 +1961,7 @@ private:
             ImGui::SetCursorPosX(leftMargin);
             ImGui::Spacing();
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + barWidth);
-            ImGui::TextColored(kAmber, "%s", view.status.c_str());
+            ImGui::TextColored(kAmber, "%s", view.localizedStatus().c_str());
             ImGui::PopTextWrapPos();
         }
 
@@ -1960,17 +1972,17 @@ private:
     }
 
     void browser(const net::SessionView& view, const GameAssets& assets, bool embedded = false) {
-        groupTitle("SALAS EN RED LOCAL", &assets);
+        groupTitle(tr(Text::LanGamesUpper), &assets);
         const auto avail = ImGui::GetContentRegionAvail();
         const float tableH = std::max(115.0f, avail.y - (embedded ? 172.0f : 186.0f));
         ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
-        if (ImGui::BeginTable("Salas LAN", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+        if (ImGui::BeginTable(tr(Text::LanGames), 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
             ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_ScrollY,
             {0, tableH})) {
-            ImGui::TableSetupColumn("Sala / Host", ImGuiTableColumnFlags_WidthStretch, 1.55f);
-            ImGui::TableSetupColumn("Misión", ImGuiTableColumnFlags_WidthStretch, 1.45f);
-            ImGui::TableSetupColumn("Jugadores", ImGuiTableColumnFlags_WidthStretch, 0.85f);
-            ImGui::TableSetupColumn("Estado", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn(tr(Text::LobbyHost), ImGuiTableColumnFlags_WidthStretch, 1.55f);
+            ImGui::TableSetupColumn(tr(Text::Mission), ImGuiTableColumnFlags_WidthStretch, 1.45f);
+            ImGui::TableSetupColumn(tr(Text::Players), ImGuiTableColumnFlags_WidthStretch, 0.85f);
+            ImGui::TableSetupColumn(tr(Text::Status), ImGuiTableColumnFlags_WidthStretch, 1.0f);
             ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthStretch, 0.65f);
             ImGui::TableSetupColumn("##join", ImGuiTableColumnFlags_WidthFixed, 175.0f);
             ImGui::TableSetupScrollFreeze(0, 1);
@@ -1991,9 +2003,9 @@ private:
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 if (game.info.levelName == net::kLevelNames[game.info.levelIndex]) {
-                    ImGui::TextUnformatted(kMissions[game.info.levelIndex]);
+                    ImGui::TextUnformatted(tr(kMissionLabels[game.info.levelIndex]));
                 } else {
-                    ImGui::Text("Mapa: %s", game.info.levelName.c_str());
+                    ImGui::Text(tr(Text::MapTitle), game.info.levelName.c_str());
                 }
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
@@ -2001,7 +2013,7 @@ private:
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(game.info.inMatch ? kAmber : kGreen, "%s",
-                    game.info.inMatch ? "EN PARTIDA" : "EN SALA");
+                    game.info.inMatch ? tr(Text::InGame) : tr(Text::InLobby));
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 if (assets.mono) ImGui::PushFont(assets.mono);
@@ -2009,7 +2021,7 @@ private:
                 if (assets.mono) ImGui::PopFont();
                 ImGui::TableNextColumn();
                 ImGui::BeginDisabled(game.info.playerCount >= game.info.maxPlayers);
-                if (nativeActionButton(game.info.inMatch ? "Entrar" : "Unirse", assets, {158, 32}, true)) {
+                if (nativeActionButton(game.info.inMatch ? tr(Text::JoinInProgress) : tr(Text::Join), assets, {158, 32}, true)) {
                     join(game.endpoint, endpoint.substr(0, endpoint.find(':')));
                 }
                 ImGui::EndDisabled();
@@ -2018,33 +2030,33 @@ private:
             if (view.games.empty()) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                ImGui::TextDisabled("Buscando salas en la red local…");
+                ImGui::TextDisabled(tr(Text::SearchingLan));
             }
             ImGui::EndTable();
         }
         ImGui::Spacing();
-        groupTitle("CONEXIÓN DIRECTA POR IP", &assets);
+        groupTitle(tr(Text::DirectIp), &assets);
         ImGui::SetNextItemWidth(220);
         if (assets.mono) ImGui::PushFont(assets.mono);
         ImGui::InputText("IPv4", address_, sizeof(address_));
         ImGui::SameLine();
         ImGui::SetNextItemWidth(130);
-        ImGui::InputInt("Puerto", &joinPort_, 0);
+        ImGui::InputInt(tr(Text::Port), &joinPort_, 0);
         if (assets.mono) ImGui::PopFont();
         ImGui::SameLine();
-        if (nativeActionButton("Conectar", assets, {146, ImGui::GetFrameHeight() + 4.0f}, true)) connectDirect();
+        if (nativeActionButton(tr(Text::Connect), assets, {146, ImGui::GetFrameHeight() + 4.0f}, true)) connectDirect();
         ImGui::EndDisabled();
-        if (!connectError_.empty()) ImGui::TextColored(kAmber, "%s", connectError_.c_str());
+        if (connectError_ != Text::None) ImGui::TextColored(kAmber, "%s", tr(connectError_));
         if (view.mode == net::SessionMode::joining || !view.status.empty()) {
-            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? "Conectando…" : view.status.c_str());
+            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? tr(Text::Connecting) : view.localizedStatus().c_str());
         }
         ImGui::Spacing();
         ImGui::BeginDisabled(view.mode == net::SessionMode::joining || view.connected());
-        if (nativeActionButton("Actualizar", assets, {154, 40}, false) && session_.discover()) session_.startWorker();
+        if (nativeActionButton(tr(Text::Refresh), assets, {154, 40}, false) && session_.discover()) session_.startWorker();
         ImGui::EndDisabled();
         if (!embedded) {
             ImGui::SameLine();
-            if (nativeActionButton("Volver", assets, {140, 40}, false)) {
+            if (nativeActionButton(tr(Text::Back), assets, {140, 40}, false)) {
                 if (view.mode == net::SessionMode::joining) session_.stop();
                 setScreen(OverlayScreen::MultiplayerHub);
             }
@@ -2054,18 +2066,20 @@ private:
     void connectDirect() {
         IN_ADDR ip{};
         if (InetPtonA(AF_INET, address_, &ip) != 1 || joinPort_ < 1 || joinPort_ > 65535) {
-            connectError_ = "Introduce una dirección IPv4 y un puerto válido (1–65535).";
+            connectError_ = Text::InvalidAddress;
             return;
         }
-        connectError_.clear();
+        connectError_ = Text::None;
         join({ntohl(ip.s_addr), static_cast<std::uint16_t>(joinPort_)}, address_);
     }
 
     void lobbyRoster(const net::SessionView& view, const GameAssets& assets, bool host) {
-        groupTitle("JUGADORES", &assets);
+        groupTitle(tr(Text::PlayersUpper), &assets);
         const float spacingY = 6.0f;
+        // Never shorter than a card's two text lines plus its padding.
+        const float minRowHeight = ImGui::GetTextLineHeight() * 2.0f + spacingY + 15.0f;
         const auto rowHeight = std::clamp((ImGui::GetContentRegionAvail().y - spacingY * 7.0f) / 8.0f,
-                                          46.0f, 64.0f);
+                                          minRowHeight, std::max(minRowHeight, 64.0f));
         if (inspectSlot_ >= 0 && (inspectSlot_ >= static_cast<int>(view.lobby.slots.size()) ||
                                   !view.lobby.slots[inspectSlot_].occupied)) {
             inspectSlot_ = -1;
@@ -2076,7 +2090,7 @@ private:
         for (std::size_t id = 0; id < view.lobby.slots.size(); ++id) {
             const auto& slot = view.lobby.slots[id];
             const int slotId = static_cast<int>(id);
-            const bool isSelected = (selectedRosterSlot_ == slotId && ImGui::IsPopupOpen("Opciones de jugador"));
+            const bool isSelected = (selectedRosterSlot_ == slotId && ImGui::IsPopupOpen("##player_options"));
             const bool isHoveredPrev = (hoveredRosterSlot_ == slotId);
             ImGui::PushID(slotId);
             const ImVec4 bg = !slot.occupied ? ImVec4{0.000f, 0.070f, 0.000f, 0.68f}
@@ -2088,7 +2102,7 @@ private:
             ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
             ImGui::PushStyleColor(ImGuiCol_Border, border);
             const auto cardPos = ImGui::GetCursorScreenPos();
-            if (ImGui::BeginChild("jugador", {0, rowHeight}, ImGuiChildFlags_Borders,
+            if (ImGui::BeginChild("player_card", {0, rowHeight}, ImGuiChildFlags_Borders,
                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                                   ImGuiWindowFlags_NavFlattened)) {
                 if (assets.mono) ImGui::PushFont(assets.mono);
@@ -2102,7 +2116,7 @@ private:
                     draw.AddCircleFilled({p.x + 5.0f, p.y + 8.5f}, 4.5f, ImGui::ColorConvertFloat4ToU32(tint));
                     ImGui::Dummy({13.0f, 0.0f});
                     ImGui::SameLine(0.0f, 6.0f);
-                    const auto* badge = id == net::kHostId ? "HOST" : slot.lobbyReady ? "LISTO" : "ESPERANDO";
+                    const auto* badge = id == net::kHostId ? tr(Text::HostUpper) : slot.lobbyReady ? tr(Text::ReadyUpper) : tr(Text::WaitingUpper);
                     const float badgeWidth = ImGui::CalcTextSize(badge).x;
                     const float nameWidth = std::max(36.0f, ImGui::GetContentRegionAvail().x - badgeWidth - 12.0f);
                     const auto textPos = ImGui::GetCursorScreenPos();
@@ -2122,7 +2136,7 @@ private:
                     if (assets.mono) ImGui::PushFont(assets.mono);
                     const float pingW = ImGui::CalcTextSize(pingBuf).x;
                     if (assets.mono) ImGui::PopFont();
-                    ImGui::TextColored(kMutedGreen, "%s", kCharacters[slot.identity.sprite]);
+                    ImGui::TextColored(kMutedGreen, "%s", tr(kCharacterLabels[slot.identity.sprite]));
                     ImGui::SameLine(std::max(120.0f, ImGui::GetWindowContentRegionMax().x - pingW - 2.0f));
                     if (assets.mono) ImGui::PushFont(assets.mono);
                     ImGui::TextDisabled("%s", pingBuf);
@@ -2141,7 +2155,7 @@ private:
                         hoveredRosterSlot_ = slotId;
                         if (cardHovered) {
                             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                            ImGui::SetTooltip("Clic o Enter para opciones de %s", slot.identity.name.c_str());
+                            ImGui::SetTooltip(tr(Text::PlayerOptionsHint), slot.identity.name.c_str());
                         }
                         if (activated) {
                             selectedRosterSlot_ = slotId;
@@ -2157,7 +2171,7 @@ private:
                         openPlayerPopupNow_ = true;
                     }
                 } else {
-                    ImGui::TextDisabled("Libre");
+                    ImGui::TextDisabled(tr(Text::OpenSlot));
                 }
             }
             ImGui::EndChild();
@@ -2167,7 +2181,7 @@ private:
         ImGui::PopStyleVar(2);
 
         if (std::exchange(openPlayerPopupNow_, false)) {
-            ImGui::OpenPopup("Opciones de jugador");
+            ImGui::OpenPopup("##player_options");
         }
 
         if (selectedRosterSlot_ >= 0 && selectedRosterSlot_ < static_cast<int>(view.lobby.slots.size())) {
@@ -2185,7 +2199,7 @@ private:
             ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2.0f);
             ImGui::PushStyleColor(ImGuiCol_PopupBg, {0.000f, 0.135f, 0.000f, 0.98f});
             ImGui::PushStyleColor(ImGuiCol_Border, {0.16f, 0.72f, 0.20f, 1.0f});
-            if (ImGui::BeginPopup("Opciones de jugador")) {
+            if (ImGui::BeginPopup("##player_options")) {
                 if (!target.occupied) {
                     ImGui::CloseCurrentPopup();
                 } else {
@@ -2202,8 +2216,8 @@ private:
                     ImGui::TextColored(tint, "%s", target.identity.name.c_str());
                     if (assets.button) ImGui::PopFont();
                     ImGui::TextColored(kMutedGreen, "%s  ·  %u ms  ·  %s",
-                        kCharacters[target.identity.sprite], unsigned(target.pingMs),
-                        isHostSlot ? "HOST" : target.lobbyReady ? "LISTO" : "ESPERANDO");
+                        tr(kCharacterLabels[target.identity.sprite]), unsigned(target.pingMs),
+                        isHostSlot ? tr(Text::HostUpper) : target.lobbyReady ? tr(Text::ReadyUpper) : tr(Text::WaitingUpper));
                     const auto lineMin = ImGui::GetCursorScreenPos();
                     ImGui::GetWindowDrawList()->AddLine(lineMin,
                         {lineMin.x + ImGui::GetContentRegionAvail().x, lineMin.y}, kNativeGreenBar, 1.5f);
@@ -2211,28 +2225,28 @@ private:
 
                     if (!isSelf) {
                         const bool inspecting = (inspectSlot_ == selectedRosterSlot_);
-                        if (nativeActionButton(inspecting ? "Volver a mi personaje" : "Ver personaje", assets, {-1, 34}, true)) {
+                        if (nativeActionButton(inspecting ? tr(Text::BackToMyCharacter) : tr(Text::ViewCharacter), assets, {-1, 34}, true)) {
                             inspectSlot_ = inspecting ? -1 : selectedRosterSlot_;
                             ImGui::CloseCurrentPopup();
                         }
                     }
-                    if (nativeActionButton("Mencionar en chat", assets, {-1, 34}, false)) {
+                    if (nativeActionButton(tr(Text::Mention), assets, {-1, 34}, false)) {
                         std::snprintf(chat_, sizeof(chat_), "@%s ", target.identity.name.c_str());
                         focusLobbyChat_ = true;
                         ImGui::CloseCurrentPopup();
                     }
-                    if (nativeActionButton("Copiar nombre", assets, {-1, 34}, false)) {
+                    if (nativeActionButton(tr(Text::CopyName), assets, {-1, 34}, false)) {
                         ImGui::SetClipboardText(target.identity.name.c_str());
                         ImGui::CloseCurrentPopup();
                     }
                     if (host && !isHostSlot) {
-                        if (nativeDangerButton("Expulsar de la sala", assets, {-1, 36})) {
-                            session_.kick(static_cast<std::uint8_t>(selectedRosterSlot_), "Expulsado por el anfitrión");
+                        if (nativeDangerButton(tr(Text::KickFromLobby), assets, {-1, 36})) {
+                            session_.kick(static_cast<std::uint8_t>(selectedRosterSlot_));
                             if (inspectSlot_ == selectedRosterSlot_) inspectSlot_ = -1;
                             ImGui::CloseCurrentPopup();
                         }
                     }
-                    if (nativeActionButton("Cerrar", assets, {-1, 32}, false) ||
+                    if (nativeActionButton(tr(Text::Close), assets, {-1, 32}, false) ||
                         (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
                         ImGui::CloseCurrentPopup();
                     }
@@ -2280,48 +2294,49 @@ private:
             assets.drawCharacter(draw, *frame, min, {min.x + w * scale, min.y + h * scale},
                                  ImGui::ColorConvertFloat4ToU32(tint));
         } else {
-            draw.AddText({p.x + 14, center.y}, IM_COL32(150, 185, 150, 255), "Vista previa no disponible");
+            draw.AddText({p.x + 14, center.y}, IM_COL32(150, 185, 150, 255), tr(Text::PreviewUnavailable));
         }
         draw.PopClipRect();
         draw.AddRect(p, end, kNativeGreenBorder, 2, 0, 1.5f);
         ImGui::Dummy({width, height});
         if (inspecting) {
-            ImGui::TextColored(kAmber, "Inspeccionando: %s", view.lobby.slots[inspectSlot_].identity.name.c_str());
+            ImGui::TextColored(kAmber, tr(Text::Inspecting), view.lobby.slots[inspectSlot_].identity.name.c_str());
             ImGui::SameLine();
-            if (ImGui::SmallButton("Mi personaje")) inspectSlot_ = -1;
+            if (ImGui::SmallButton(tr(Text::MyCharacter))) inspectSlot_ = -1;
         }
     }
 
     void lobbyProfile(const net::SessionView& view, GameAssets& assets) {
-        groupTitle("PERSONAJE", &assets);
+        groupTitle(tr(Text::CharacterUpper), &assets);
         characterPreview(view, assets);
         ImGui::Dummy({0, 3});
-        if (nativeArrowButton("##rotL", assets, true, 26.0f)) previewDirection_ = (previewDirection_ + 7) % 8;
+        // WAX views advance with the character turning to the viewer's left, as the left arrow does.
+        if (nativeArrowButton("##rotL", assets, true, 26.0f)) previewDirection_ = (previewDirection_ + 1) % 8;
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kMutedGreen, "Rotar");
+        ImGui::TextColored(kMutedGreen, tr(Text::Rotate));
         ImGui::SameLine();
-        if (nativeArrowButton("##rotR", assets, false, 26.0f)) previewDirection_ = (previewDirection_ + 1) % 8;
+        if (nativeArrowButton("##rotR", assets, false, 26.0f)) previewDirection_ = (previewDirection_ + 7) % 8;
         ImGui::SameLine(0.0f, 12.0f);
-        constexpr std::array poses{"Quieto", "Caminar", "Disparar"};
+        const std::array poses{tr(Text::Idle), tr(Text::Walk), tr(Text::Fire)};
         auto pose = static_cast<int>(previewPose_);
         ImGui::SetNextItemWidth(std::max(105.0f, ImGui::GetContentRegionAvail().x));
-        if (ImGui::Combo("##postura", &pose, poses.data(), static_cast<int>(poses.size()))) {
+        if (ImGui::Combo("##pose", &pose, poses.data(), static_cast<int>(poses.size()))) {
             previewPose_ = static_cast<unsigned>(pose);
             previewStarted_ = ImGui::GetTime();
         }
         ImGui::Dummy({0, 2});
         ImGui::BeginDisabled(view.lobby.inMatch);
         ImGui::SetNextItemWidth(-74);
-        bool changed = ImGui::InputText("Nombre", name_, sizeof(name_));
+        bool changed = ImGui::InputText(tr(Text::Name), name_, sizeof(name_));
         const auto sprite = config_.identity.sprite;
         if (nativeArrowButton("##charL", assets, true, 26.0f)) {
-            config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacters.size() - 1) % kCharacters.size());
+            config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacterLabels.size() - 1) % kCharacterLabels.size());
             inspectSlot_ = -1;
         }
         ImGui::SameLine();
         const float labelSpace = std::max(80.0f, ImGui::GetContentRegionAvail().x - 36.0f);
-        const auto charLabel = kCharacters[config_.identity.sprite];
+        const auto charLabel = tr(kCharacterLabels[config_.identity.sprite]);
         const auto textSz = ImGui::CalcTextSize(charLabel);
         const auto labelPos = ImGui::GetCursorScreenPos();
         drawShadowText(*ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(),
@@ -2330,24 +2345,24 @@ private:
         ImGui::Dummy({labelSpace, 26.0f});
         ImGui::SameLine();
         if (nativeArrowButton("##charR", assets, false, 26.0f)) {
-            config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacters.size());
+            config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacterLabels.size());
             inspectSlot_ = -1;
         }
         changed |= sprite != config_.identity.sprite;
         ImGui::Dummy({0, 2});
         struct Preset { const char* name; net::Color rgb; };
-        constexpr std::array<Preset, 8> presets{{
-            {"Azul Rebelde", {70, 145, 242}}, {"Ámbar Jedi", {246, 184, 82}},
-            {"Verde Endor", {107, 200, 104}}, {"Rojo Sith", {232, 69, 75}},
-            {"Púrpura Mace", {181, 108, 225}}, {"Cian Hoth", {79, 212, 226}},
-            {"Naranja Piloto", {240, 129, 59}}, {"Blanco Storm", {239, 242, 247}}
+        const std::array<Preset, 8> presets{{
+            {tr(Text::RebelBlue), {70, 145, 242}}, {tr(Text::JediAmber), {246, 184, 82}},
+            {tr(Text::EndorGreen), {107, 200, 104}}, {tr(Text::SithRed), {232, 69, 75}},
+            {tr(Text::MacePurple), {181, 108, 225}}, {tr(Text::HothCyan), {79, 212, 226}},
+            {tr(Text::PilotOrange), {240, 129, 59}}, {tr(Text::StormWhite), {239, 242, 247}}
         }};
         const float swatch = std::clamp((ImGui::GetContentRegionAvail().x - 7 * ImGui::GetStyle().ItemSpacing.x) / 8,
                                         13.0f, 30.0f);
         for (std::size_t i = 0; i < presets.size(); ++i) {
             if (i) ImGui::SameLine();
             ImGui::PushID(static_cast<int>(i));
-            if (ImGui::ColorButton("##tono", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 24})) {
+            if (ImGui::ColorButton("##swatch", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 24})) {
                 tint_ = color(presets[i].rgb);
                 inspectSlot_ = -1;
                 changed = true;
@@ -2356,7 +2371,7 @@ private:
             ImGui::PopID();
         }
         ImGui::Dummy({0, 2});
-        if (ImGui::ColorEdit3("Color personalizado", &tint_.x, ImGuiColorEditFlags_NoInputs)) {
+        if (ImGui::ColorEdit3(tr(Text::CustomColor), &tint_.x, ImGuiColorEditFlags_NoInputs)) {
             inspectSlot_ = -1;
             changed = true;
         }
@@ -2384,7 +2399,7 @@ private:
         ImGui::PopStyleVar();
         ImGui::SetNextItemWidth(-1);
         if (std::exchange(focusLobbyChat_, false)) ImGui::SetKeyboardFocusHere();
-        if (ImGui::InputTextWithHint("##mensaje", "Escribe un mensaje · Enter para enviar", chat_, sizeof(chat_),
+        if (ImGui::InputTextWithHint("##lobby_message", tr(Text::ChatHint), chat_, sizeof(chat_),
                                    ImGuiInputTextFlags_EnterReturnsTrue) &&
             chat_[0] && net::validUtf8(chat_) && session_.send(net::ChatMessage{view.localId, chat_})) {
             chat_[0] = 0;
@@ -2408,7 +2423,7 @@ private:
         if (!ImGui::BeginCombo(id, missionTitle(level, map).c_str(), ImGuiComboFlags_HeightLarge)) return false;
         const auto custom = maps_.list();
         if (!custom.empty()) {
-            ImGui::TextColored(kAmber, "MAPAS PERSONALIZADOS");
+            ImGui::TextColored(kAmber, tr(Text::CustomMaps));
             for (std::size_t i = 0; i < custom.size(); ++i) {
                 ImGui::PushID(static_cast<int>(i));
                 if (ImGui::Selectable(custom[i].ref.name.c_str(), map.hash == custom[i].ref.hash && map.custom())) {
@@ -2420,16 +2435,16 @@ private:
             }
             ImGui::Separator();
         }
-        ImGui::TextColored(kAmber, "CÁMARA ACORAZADA");
-        if (ImGui::Selectable("El Vengador (Prototipo)", !map.custom() && level == net::kAvengerLevelIndex)) {
+        ImGui::TextColored(kAmber, tr(Text::Vault));
+        if (ImGui::Selectable(tr(Text::AvengerPrototype), !map.custom() && level == net::kAvengerLevelIndex)) {
             level = net::kAvengerLevelIndex;
             map = {};
             changed = true;
         }
         ImGui::Separator();
-        ImGui::TextColored(kAmber, "CAMPAÑA");
+        ImGui::TextColored(kAmber, tr(Text::Campaign));
         for (std::size_t i = 0; i < net::kCampaignLevelCount; ++i) {
-            if (ImGui::Selectable(kMissions[i], !map.custom() && level == i)) {
+            if (ImGui::Selectable(tr(kMissionLabels[i]), !map.custom() && level == i)) {
                 level = static_cast<std::uint8_t>(i);
                 map = {};
                 changed = true;
@@ -2445,48 +2460,48 @@ private:
         if (!map.custom()) return;
         scanMaps();
         if (hasMap(map)) {
-            ImGui::TextColored(kGreen, "Tienes este mapa");
+            ImGui::TextColored(kGreen, tr(Text::MapInstalled));
             return;
         }
         const auto status = downloader_.status();
         const bool current = status.map == map;
-        ImGui::TextColored(kAmber, "No tienes este mapa");
+        ImGui::TextColored(kAmber, tr(Text::MapMissing));
         if (current && status.state == net::MapDownloader::State::downloading) {
             char text[48];
-            std::snprintf(text, sizeof text, "%.1f / %.1f MB", status.received / 1048576.0, map.size / 1048576.0);
+            std::snprintf(text, sizeof text, tr(Text::DownloadProgress), status.received / 1048576.0, map.size / 1048576.0);
             ImGui::ProgressBar(float(status.received) / float(map.size), {-1, 0}, text);
             return;
         }
         if (current && status.state == net::MapDownloader::State::failed) {
             ImGui::PushTextWrapPos();
-            ImGui::TextColored(kAmber, "%s", status.error.c_str());
+            ImGui::TextColored(kAmber, "%s", tr(status.error));
             ImGui::PopTextWrapPos();
         }
         char label[64];
-        std::snprintf(label, sizeof label, "Descargar mapa (%.1f MB)", map.size / 1048576.0);
+        std::snprintf(label, sizeof label, tr(Text::DownloadMap), map.size / 1048576.0);
         if (nativeActionButton(label, assets, {-1, 36}, true)) downloader_.start(view.server, map);
     }
 
     void lobbyMission(const net::SessionView& view, const GameAssets& assets, bool host, int count) {
-        groupTitle("MISIÓN", &assets);
+        groupTitle(tr(Text::MissionUpper), &assets);
         auto mission = view.lobby.levelIndex;
         auto map = view.lobby.map;
         auto difficulty = static_cast<int>(view.lobby.difficulty);
         auto rules = view.lobby.rules;
         ImGui::BeginDisabled(!host || view.lobby.inMatch);
         ImGui::SetNextItemWidth(-1);
-        bool changed = missionCombo("##misión", mission, map);
+        bool changed = missionCombo("##mission", mission, map);
         const auto& icon = assets.difficulty[difficulty];
         if (icon.view) {
             ImGui::Image(textureId(icon), {34, 34 * float(icon.height) / float(icon.width)});
             ImGui::SameLine();
         }
         ImGui::SetNextItemWidth(-1);
-        changed |= ImGui::Combo("##dificultad", &difficulty, kDifficulty.data(), static_cast<int>(kDifficulty.size()));
+        changed |= ImGui::Combo("##difficulty", &difficulty, translatedLabels(kDifficultyLabels).data(), static_cast<int>(kDifficultyLabels.size()));
         ImGui::EndDisabled();
         if (!host) mapDownload(view, assets);
-        if (nativeActionButton("Ajustes de sala", assets, {-1, 36}, false) || std::exchange(openSettingsPopup_, false)) {
-            ImGui::OpenPopup("Ajustes de sala");
+        if (nativeActionButton(tr(Text::RoomSettings), assets, {-1, 36}, false) || std::exchange(openSettingsPopup_, false)) {
+            ImGui::OpenPopup("##room_settings");
         }
         const auto* vp = ImGui::GetMainViewport();
         const float sc = std::clamp(vp->Size.y / 1080.0f, 0.65f, 1.35f);
@@ -2496,7 +2511,7 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
         ImGui::PushStyleColor(ImGuiCol_PopupBg, {0, 0, 0, 0});
-        if (ImGui::BeginPopup("Ajustes de sala", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+        if (ImGui::BeginPopup("##room_settings", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
             const auto pos = ImGui::GetWindowPos();
             const auto sz = ImGui::GetWindowSize();
             auto& draw = *ImGui::GetWindowDrawList();
@@ -2508,14 +2523,14 @@ private:
             }
             ImFont* hdrFont = assets.barFont ? assets.barFont : (assets.heading ? assets.heading : ImGui::GetFont());
             const float hdrSize = std::clamp(hdrFont->FontSize * 0.85f * sc, 16.0f, 24.0f);
-            const char* hdrText = "Ajustes de sala";
+            const char* hdrText = tr(Text::RoomSettings);
             const auto hts = hdrFont->CalcTextSizeA(hdrSize, FLT_MAX, 0.0f, hdrText);
             drawShadowText(draw, hdrFont, hdrSize,
                            {pos.x + (sz.x - hts.x) * 0.5f, pos.y + sz.y * 0.060f - hts.y * 0.5f},
                            kNativeWhite, hdrText, 1.5f);
 
             char footerBuf[96];
-            std::snprintf(footerBuf, sizeof(footerBuf), "Puerto de la sala: %u", unsigned(view.gamePort));
+            std::snprintf(footerBuf, sizeof(footerBuf), tr(Text::RoomPort), unsigned(view.gamePort));
             const auto fts = hdrFont->CalcTextSizeA(hdrSize * 0.85f, FLT_MAX, 0.0f, footerBuf);
             drawShadowText(draw, hdrFont, hdrSize * 0.85f,
                            {pos.x + (sz.x - fts.x) * 0.5f, pos.y + sz.y * 0.946f - fts.y * 0.5f},
@@ -2526,28 +2541,28 @@ private:
             ImGui::SetCursorScreenPos(innerPos);
             ImGui::PushStyleColor(ImGuiCol_ChildBg, {0, 0, 0, 0});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 6});
-            if (ImGui::BeginChild("##ajustes_inner", innerSz, ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened)) {
+            if (ImGui::BeginChild("##settings_inner", innerSz, ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened)) {
                 ImGui::BeginDisabled(!host || view.lobby.inMatch);
                 int seats = rules.maxPlayers;
                 const auto minimum = std::max(2, count);
-                if (ImGui::SliderInt("Máx. jugadores", &seats, minimum, 8, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                if (ImGui::SliderInt(tr(Text::MaxPlayers), &seats, minimum, 8, "%d", ImGuiSliderFlags_AlwaysClamp)) {
                     rules.maxPlayers = static_cast<std::uint8_t>(seats);
                     changed = true;
                 }
-                changed |= ImGui::Checkbox("Fuego amigo", &rules.friendlyFire);
-                changed |= ImGui::Checkbox("Respawn estilo Doom", &rules.doomRespawn);
+                changed |= ImGui::Checkbox(tr(Text::FriendlyFire), &rules.friendlyFire);
+                changed |= ImGui::Checkbox(tr(Text::DoomRespawn), &rules.doomRespawn);
                 int delay = rules.respawnDelaySec;
-                if (ImGui::SliderInt("Retraso de respawn", &delay, 0, 60, "%d s", ImGuiSliderFlags_AlwaysClamp)) {
+                if (ImGui::SliderInt(tr(Text::RespawnDelay), &delay, 0, 60, tr(Text::Seconds), ImGuiSliderFlags_AlwaysClamp)) {
                     rules.respawnDelaySec = static_cast<std::uint8_t>(delay);
                     changed = true;
                 }
-                changed |= ImGui::Checkbox("Conservar armas al recogerlas", &rules.weaponStay);
-                changed |= ImGui::Checkbox("Llaves compartidas", &rules.sharedKeys);
+                changed |= ImGui::Checkbox(tr(Text::WeaponStayHint), &rules.weaponStay);
+                changed |= ImGui::Checkbox(tr(Text::SharedKeys), &rules.sharedKeys);
                 ImGui::EndDisabled();
                 if (host) {
                     ImGui::Spacing();
                     ImGui::SetNextItemWidth(130);
-                    if (ImGui::InputInt("Puerto para próxima sala", &hostPort_, 0)) {
+                    if (ImGui::InputInt(tr(Text::NextRoomPort), &hostPort_, 0)) {
                         hostPort_ = std::clamp(hostPort_, 1, 65535);
                         config_.port = static_cast<std::uint16_t>(hostPort_);
                         saved();
@@ -2556,7 +2571,7 @@ private:
                 ImGui::Spacing();
                 const float btnW = 165.0f;
                 ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - btnW) * 0.5f);
-                if (nativeActionButton("Cerrar", assets, {btnW, 38}, true) ||
+                if (nativeActionButton(tr(Text::Close), assets, {btnW, 38}, true) ||
                     (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
                     ImGui::CloseCurrentPopup();
                 }
@@ -2576,14 +2591,14 @@ private:
             }
         }
         ImGui::Spacing();
-        groupTitle("CHAT DE SALA", &assets);
+        groupTitle(tr(Text::LobbyChat), &assets);
         lobbyChat(view);
     }
 
     void lobby(const net::SessionView& view, GameAssets& assets) {
         if (!view.connected() || view.localId >= net::kMaxPlayers) {
-            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? "Conectando…" : "Sala no disponible");
-            if (nativeActionButton("Volver", assets, {150, 40}, false)) setScreen(OverlayScreen::MultiplayerHub);
+            ImGui::TextColored(kMutedGreen, "%s", view.mode == net::SessionMode::joining ? tr(Text::Connecting) : tr(Text::LobbyUnavailable));
+            if (nativeActionButton(tr(Text::Back), assets, {150, 40}, false)) setScreen(OverlayScreen::MultiplayerHub);
             return;
         }
         const bool host = view.mode == net::SessionMode::hosting;
@@ -2598,22 +2613,22 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.000f, 0.088f, 0.000f, 0.85f});
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {16, 14});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10, 8});
-        if (ImGui::BeginChild("Jugadores", {width, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyRoster(view, assets, host);
+        if (ImGui::BeginChild(tr(Text::Players), {width, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyRoster(view, assets, host);
         ImGui::EndChild();
         ImGui::SameLine(0.0f, gap);
-        if (ImGui::BeginChild("Perfil", {width, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyProfile(view, assets);
+        if (ImGui::BeginChild(tr(Text::Profile), {width, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyProfile(view, assets);
         ImGui::EndChild();
         ImGui::SameLine(0.0f, gap);
-        if (ImGui::BeginChild("Misión y chat", {0, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyMission(view, assets, host, count);
+        if (ImGui::BeginChild(tr(Text::MissionAndChat), {0, height}, ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened)) lobbyMission(view, assets, host, count);
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
         ImGui::Dummy({0, 6});
         if (view.lobby.inMatch) {
-            ImGui::TextColored(kAmber, "PARTIDA EN CURSO — Misión actual: %s",
+            ImGui::TextColored(kAmber, tr(Text::GameInProgress),
                                missionTitle(view.lobby.levelIndex, view.lobby.map).c_str());
             ImGui::BeginDisabled(!hasMap(view.lobby.map));
-            if (nativeActionButton(view.matchJoined ? "Continuar partida" : "Unirse a la partida", assets, {245, 42}, true)) {
+            if (nativeActionButton(view.matchJoined ? tr(Text::ResumeGame) : tr(Text::JoinMatch), assets, {245, 42}, true)) {
                 if (view.matchJoined) setScreen(OverlayScreen::None);
                 else session_.joinMatch();
             }
@@ -2623,26 +2638,26 @@ private:
             const auto ready = 1 + std::count_if(view.lobby.slots.begin() + 1, view.lobby.slots.end(),
                 [](const net::Slot& slot) { return slot.occupied && slot.lobbyReady; });
             ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(ready == count ? kGreen : kAmber, "Listos: %d / %d", static_cast<int>(ready), count);
+            ImGui::TextColored(ready == count ? kGreen : kAmber, tr(Text::ReadyCount), static_cast<int>(ready), count);
             ImGui::SameLine();
             ImGui::BeginDisabled(ready == count);
-            ImGui::Checkbox("Forzar inicio", &forceStart_);
+            ImGui::Checkbox(tr(Text::ForceStart), &forceStart_);
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 20.0f);
             ImGui::BeginDisabled(ready != count && !forceStart_);
-            if (nativeActionButton("Empezar partida", assets, {236, 42}, true)) session_.startMatch(forceStart_);
+            if (nativeActionButton(tr(Text::StartGame), assets, {236, 42}, true)) session_.startMatch(forceStart_);
             ImGui::EndDisabled();
             ImGui::SameLine();
         } else {
             ImGui::BeginDisabled(!ownSlot.lobbyReady && !hasMap(view.lobby.map));
-            if (nativeActionButton(ownSlot.lobbyReady ? "Cancelar listo" : "¡Estoy listo!", assets, {214, 42}, true)) {
+            if (nativeActionButton(ownSlot.lobbyReady ? tr(Text::Unready) : tr(Text::Ready), assets, {214, 42}, true)) {
                 session_.setLobbyReady(!ownSlot.lobbyReady);
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
         }
-        if (nativeActionButton(host ? "Cerrar sala" : "Salir de la sala", assets, {188, 42}, false)) {
-            session_.disconnect(host ? "El anfitrión cerró la sala" : "Salió de la sala");
+        if (nativeActionButton(host ? tr(Text::CloseLobby) : tr(Text::LeaveLobby), assets, {188, 42}, false)) {
+            session_.disconnect(host ? english(Text::HostClosedLobby) : english(Text::LeftSession));
             setScreen(host ? OverlayScreen::MultiplayerHub : OverlayScreen::ServerBrowser);
         }
     }
@@ -2675,8 +2690,8 @@ private:
             drawShadowText(draw, labelFont, labelSz, {x, cy - lts.y * 0.5f}, kNativeWhite, label, 2.0f);
             x += lts.x + 30.0f * scale;
         };
-        if (showEnter) drawPrompt("Enter", "Seleccionar");
-        if (showEsc) drawPrompt("Esc", "Volver");
+        if (showEnter) drawPrompt(tr(Text::Enter), tr(Text::Select));
+        if (showEsc) drawPrompt(tr(Text::Escape), tr(Text::Back));
 
         const char* copy = "1995-2024 TM and © Lucasfilm Ltd.";
         const float copySz = std::clamp(18.0f * scale, 12.0f, 24.0f);
@@ -2708,7 +2723,7 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.0f, 0.0f, 0.0f, 1.0f});
-        if (ImGui::Begin("##Multijugador", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+        if (ImGui::Begin("##multiplayer", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
             const auto p = viewport->Pos;
             const auto size = viewport->Size;
@@ -2738,11 +2753,11 @@ private:
             const ImVec2 frameMin{p.x + (size.x - frameW) * 0.5f, p.y + (isHub ? 186.0f : 182.0f) * scale};
             const ImVec2 frameMax{frameMin.x + frameW, frameMin.y + frameH};
 
-            // Centered bold white screen title matching native Menú principal (y=84..146 at 1080p)
+            // Centered bold white screen title matching the native main menu (y=84..146 at 1080p)
             // with KEX's cos(2*PI*t) transition dip from 140177a70.c.
-            const char* screenTitle = screen == OverlayScreen::Lobby ? "Sala multijugador"
-                                    : screen == OverlayScreen::ServerBrowser ? "Unirse a partida"
-                                    : "Multijugador";
+            const char* screenTitle = screen == OverlayScreen::Lobby ? tr(Text::MultiplayerLobby)
+                                    : screen == OverlayScreen::ServerBrowser ? tr(Text::JoinGame)
+                                    : tr(Text::Multiplayer);
             ImFont* tFont = assets.titleFont ? assets.titleFont : (assets.heading ? assets.heading : ImGui::GetFont());
             const float tSize = std::clamp(64.0f * scale, 28.0f, 96.0f);
             const auto tts = tFont->CalcTextSizeA(tSize, FLT_MAX, 0.0f, screenTitle);
@@ -2757,7 +2772,7 @@ private:
             // Metallic datapad frame with authentic phosphor-green screen interior.
             if (frameTex.view) {
                 draw.AddImage(textureId(frameTex), frameMin, frameMax);
-                // Native disabled scrollbar rail on main_window.png matching native Menú principal.
+                // Native disabled scrollbar rail on main_window.png matching the native main menu.
                 if (isHub && assets.arrowUpDisabled.view && assets.arrowDownDisabled.view && assets.sliderMiddle.view) {
                     const float railX0 = frameMin.x + frameW * 0.946f;
                     const float railW = frameW * 0.036f;
@@ -2786,27 +2801,31 @@ private:
             // Top recessed metallic header hint bar & bottom metallic footer status bar.
             const char* topHint = isHub ? hubHint(view)
                                 : screen == OverlayScreen::ServerBrowser
-                                    ? "Selecciona una sala en red local o conéctate mediante IP directa"
+                                    ? tr(Text::BrowseHelp)
                                 : view.lobby.inMatch
-                                    ? "¡Partida en curso! Únete ahora o espera a la siguiente misión"
-                                    : "Configura tu personaje, misión y reglas antes de iniciar la partida";
+                                    ? tr(Text::DropInHelp)
+                                    : tr(Text::LobbyHelp);
             char footerBuf[160];
             const char* agentName = name_[0] ? name_ : "Kyle Katarn";
             if (screen == OverlayScreen::Lobby && view.connected()) {
                 const int occupied = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
                     [](const net::Slot& s) { return s.occupied; }));
-                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s   ·   Jugadores: %d/%u   ·   Puerto LAN: %u",
+                std::snprintf(footerBuf, sizeof(footerBuf), tr(Text::AgentRoomStatus),
                               agentName, occupied, unsigned(view.lobby.rules.maxPlayers), unsigned(view.gamePort));
             } else if (screen == OverlayScreen::ServerBrowser) {
-                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s   ·   Salas LAN detectadas: %u",
+                std::snprintf(footerBuf, sizeof(footerBuf), tr(Text::AgentBrowserStatus),
                               agentName, static_cast<unsigned>(view.games.size()));
             } else {
-                std::snprintf(footerBuf, sizeof(footerBuf), "Agente: %s", agentName);
+                std::snprintf(footerBuf, sizeof(footerBuf), tr(Text::AgentStatus), agentName);
             }
 
             ImFont* bFont = assets.barFont ? assets.barFont : (assets.button ? assets.button : ImGui::GetFont());
-            const float topFontSz = std::clamp((isVault ? 30.0f : 38.0f) * scale, 16.0f, 54.0f);
-            const float botFontSz = std::clamp((isVault ? 28.0f : 37.0f) * scale, 16.0f, 52.0f);
+            const auto fitBar = [bFont, frameW](const char* label, float size) {
+                const float width = bFont->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x;
+                return size * std::min(1.0f, frameW * 0.91f / std::max(1.0f, width));
+            };
+            const float topFontSz = fitBar(topHint, std::clamp((isVault ? 30.0f : 38.0f) * scale, 16.0f, 54.0f));
+            const float botFontSz = fitBar(footerBuf, std::clamp((isVault ? 28.0f : 37.0f) * scale, 16.0f, 52.0f));
             const auto hts = bFont->CalcTextSizeA(topFontSz, FLT_MAX, 0.0f, topHint);
             const auto fts = bFont->CalcTextSizeA(botFontSz, FLT_MAX, 0.0f, footerBuf);
             const float topBarY = frameMin.y + frameH * (isVault ? 0.036f : 0.053f) - hts.y * 0.5f;
@@ -2865,8 +2884,13 @@ private:
         ImGui::PopStyleVar(3);
     }
 
+    static std::string chatName(const net::SessionChatLine& line) {
+        if (!line.name.empty()) return line.name;
+        return formatText(Text::PlayerNumber, std::to_string(line.senderId).c_str());
+    }
+
     static void chatLine(const net::SessionChatLine& line) {
-        ImGui::TextColored(color(line.color), "%s:", line.name.c_str());
+        ImGui::TextColored(color(line.color), "%s:", chatName(line).c_str());
         ImGui::SameLine(0, 6);
         ImGui::TextWrapped("%s", line.text.c_str());
     }
@@ -2876,7 +2900,7 @@ private:
         auto* font = ImGui::GetFont();
         const float fontSize = ImGui::GetFontSize();
         const auto pos = ImGui::GetCursorScreenPos();
-        const std::string prefix = line.name + ": ";
+        const std::string prefix = chatName(line) + ": ";
         const auto prefixSz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, prefix.c_str());
         const float wrapW = std::max(80.0f, maxWidth - prefixSz.x);
         const auto textSz = font->CalcTextSizeA(fontSize, FLT_MAX, wrapW, line.text.c_str());
@@ -2893,108 +2917,71 @@ private:
         ImGui::Dummy({std::min(maxWidth, prefixSz.x + textSz.x), lineH + 2.0f});
     }
 
+    // Drawn like the game's own HUD messages: its orange bitmap font straight over the view, no panel.
     void missionCompleteBanner(const net::SessionView& view, const GameAssets& assets) {
+        const auto& font = assets.hudFont;
         const auto* vp = ImGui::GetMainViewport();
-        const float scale = std::clamp(vp->Size.y / 1080.0f, 0.65f, 1.5f);
-        const float bannerW = std::min(vp->Size.x * 0.62f, 560.0f * scale);
-        ImGui::SetNextWindowPos({vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + 26.0f * scale},
-                                ImGuiCond_Always, {0.5f, 0.0f});
-        ImGui::SetNextWindowSize({bannerW, 0.0f}, ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18.0f * scale, 12.0f * scale});
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 5.0f * scale});
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.000f, 0.115f, 0.000f, 0.90f});
-        ImGui::PushStyleColor(ImGuiCol_Border, {0.10f, 0.68f, 0.14f, 0.95f});
-        const auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
-            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
-        if (ImGui::Begin("##mission_complete_vote", nullptr, flags)) {
-            int total = 0, readyCount = 0;
-            for (const auto& s : view.lobby.slots) {
-                if (!s.occupied) continue;
-                ++total;
-                if (s.lobbyReady) ++readyCount;
+        auto& draw = *ImGui::GetBackgroundDrawList();
+        // The HUD is a 320x200 screen stretched to 4:3; the font has two texels per HUD pixel.
+        const float pixelY = vp->Size.y / 200.0f;
+        // Keep the native top-left HUD message lane clear on every aspect ratio.
+        float y = vp->Pos.y + 17.0f * pixelY;
+        const auto line = [&](const std::string& text, float size, std::uint32_t tint) {
+            if (!font.valid()) {
+                ImFont* fallback = assets.body ? assets.body : ImGui::GetFont();
+                float pixels = pixelY * 4.5f * size;
+                const float width = fallback->CalcTextSizeA(pixels, FLT_MAX, 0.0f, text.c_str()).x;
+                pixels *= std::min(1.0f, vp->Size.x * 0.96f / std::max(1.0f, width));
+                const float fitted = fallback->CalcTextSizeA(pixels, FLT_MAX, 0.0f, text.c_str()).x;
+                const ImVec2 pos{vp->Pos.x + (vp->Size.x - fitted) * 0.5f, y};
+                drawShadowText(draw, fallback, pixels, pos, IM_COL32(235, 171, 0, tint >> IM_COL32_A_SHIFT),
+                               text.c_str(), pixelY * 0.5f);
+                y += pixels;
+                return;
             }
-            const bool ownReady = view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].lobbyReady;
-            const bool hasNextCampaign = !view.lobby.map.custom() &&
-                static_cast<std::size_t>(view.lobby.levelIndex) + 1 < net::kCampaignLevelCount;
-            const std::string destText = hasNextCampaign
-                ? std::string("Siguiente misión: ") + kMissions[view.lobby.levelIndex + 1]
-                : (!view.lobby.map.custom() && view.lobby.levelIndex == net::kCampaignLevelCount - 1
-                       ? std::string("¡Campaña completada! Volver a la sala")
-                       : std::string("Misión finalizada · Volver a la sala"));
+            float sy = pixelY * 0.5f * size, sx = sy / 1.2f;
+            const float fit = vp->Size.x * 0.96f / std::max(1.0f, font.width(text) * sx);
+            if (fit < 1.0f) { sx *= fit; sy *= fit; }
+            const float x = vp->Pos.x + (vp->Size.x - font.width(text) * sx) * 0.5f;
+            const float shadow = pixelY * 0.5f * size;
+            font.draw(draw, text, x + shadow, y + shadow, sx, sy, IM_COL32(0, 0, 0, tint >> IM_COL32_A_SHIFT));
+            font.draw(draw, text, x, y, sx, sy, tint);
+            y += HudFont::kHeight * sy * 0.82f;
+        };
+        constexpr auto kBright = IM_COL32(255, 255, 255, 255);
+        constexpr auto kDim = IM_COL32(170, 170, 170, 255);
 
-            auto& draw = *ImGui::GetWindowDrawList();
-            ImFont* hFont = assets.heading ? assets.heading : ImGui::GetFont();
-            const float hSize = std::clamp(26.0f * scale, 18.0f, 34.0f);
-            const char* title = "MISIÓN COMPLETADA";
-            const auto tts = hFont->CalcTextSizeA(hSize, FLT_MAX, 0.0f, title);
-            const float iconSz = std::clamp(22.0f * scale, 16.0f, 28.0f);
-            const float rowW = tts.x + iconSz + 10.0f * scale;
-            const float availW = ImGui::GetContentRegionAvail().x;
-            const auto headerPos = ImGui::GetCursorScreenPos();
-            const float startX = headerPos.x + std::max(0.0f, (availW - rowW) * 0.5f);
-            if (const auto* crest = rebelIcon(assets, true)) {
-                draw.AddImage(textureId(*crest), {startX, headerPos.y + (tts.y - iconSz) * 0.5f},
-                              {startX + iconSz, headerPos.y + (tts.y + iconSz) * 0.5f});
-            }
-            drawShadowText(draw, hFont, hSize, {startX + iconSz + 10.0f * scale, headerPos.y},
-                           IM_COL32(255, 214, 72, 255), title, 2.0f);
-            ImGui::Dummy({availW, tts.y});
-
-            const auto dts = ImGui::CalcTextSize(destText.c_str());
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (availW - dts.x) * 0.5f));
-            ImGui::TextColored(kCyan, "%s", destText.c_str());
-
-            const auto lineP = ImGui::GetCursorScreenPos();
-            draw.AddLine(lineP, {lineP.x + availW, lineP.y}, kNativeGreenBar, 1.5f);
-            ImGui::Dummy({0.0f, 3.0f * scale});
-
-            // Per-player ready pills + summary count.
-            char countBuf[48];
-            std::snprintf(countBuf, sizeof(countBuf), "Jugadores listos: %d / %d", readyCount, total);
-            const auto cts = ImGui::CalcTextSize(countBuf);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (availW - cts.x) * 0.5f));
-            ImGui::TextColored(readyCount * 2 >= std::max(1, total) ? kGreen : ImVec4{0.92f, 0.96f, 0.92f, 1.0f},
-                               "%s", countBuf);
-
-            // Show compact inline list of players with ready indicators.
-            bool firstChip = true;
-            for (const auto& s : view.lobby.slots) {
-                if (!s.occupied) continue;
-                if (!firstChip) ImGui::SameLine(0.0f, 12.0f * scale);
-                firstChip = false;
-                const auto p = ImGui::GetCursorScreenPos();
-                const auto col = color(s.identity.color);
-                draw.AddCircleFilled({p.x + 5.0f, p.y + ImGui::GetTextLineHeight() * 0.5f}, 4.0f,
-                                     ImGui::ColorConvertFloat4ToU32(col));
-                ImGui::Dummy({12.0f, 0.0f});
-                ImGui::SameLine(0.0f, 3.0f);
-                ImGui::TextColored(s.lobbyReady ? kGreen : ImVec4{0.62f, 0.68f, 0.62f, 1.0f},
-                                   "%s%s", s.identity.name.c_str(), s.lobbyReady ? " [OK]" : "");
-            }
-
-            if (view.lobby.advanceCountdownSec > 0) {
-                const float frac = std::clamp(static_cast<float>(view.lobby.advanceCountdownSec) / 30.0f, 0.0f, 1.0f);
-                char timerBuf[64];
-                std::snprintf(timerBuf, sizeof(timerBuf), "%s en %u s",
-                              hasNextCampaign ? "Siguiente nivel" : "Volviendo a la sala",
-                              unsigned(view.lobby.advanceCountdownSec));
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, {0.00f, 0.58f, 0.08f, 1.0f});
-                ImGui::ProgressBar(frac, {-1.0f, 22.0f * scale}, timerBuf);
-                ImGui::PopStyleColor();
-            }
-
-            const char* prompt = ownReady
-                ? "LISTO · Pulsa [Enter] para cancelar"
-                : "Pulsa [Enter] cuando estés listo para continuar";
-            const auto pts = ImGui::CalcTextSize(prompt);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (availW - pts.x) * 0.5f));
-            ImGui::TextColored(ownReady ? kGreen : kAmber, "%s", prompt);
+        int total = 0, readyCount = 0;
+        for (const auto& slot : view.lobby.slots) {
+            if (!slot.occupied) continue;
+            ++total;
+            if (slot.lobbyReady) ++readyCount;
         }
-        ImGui::End();
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(3);
+        const bool ownReady = view.localId < net::kMaxPlayers && view.lobby.slots[view.localId].lobbyReady;
+        const bool nextMission = !view.lobby.map.custom() &&
+            static_cast<std::size_t>(view.lobby.levelIndex) + 1 < net::kCampaignLevelCount;
+
+        line(tr(Text::MissionComplete), 2.0f, kBright);
+        y += 3.0f * pixelY;
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 4.0f);
+        line(ownReady ? tr(Text::VoteWaiting) : tr(Text::VotePrompt), 1.0f,
+             ownReady ? kBright : IM_COL32(255, 255, 255, 150 + static_cast<int>(105.0f * pulse)));
+        y += 3.0f * pixelY;
+        for (const auto& slot : view.lobby.slots) {
+            if (!slot.occupied) continue;
+            line(slot.identity.name + " - " + tr(slot.lobbyReady ? Text::ReadyUpper : Text::WaitingUpper), 0.75f,
+                 slot.lobbyReady ? kBright : kDim);
+        }
+        y += 3.0f * pixelY;
+        if (view.lobby.advanceCountdownSec > 0) {
+            line(formatText(nextMission ? Text::VoteNextCountdown : Text::VoteLobbyCountdown,
+                            unsigned(view.lobby.advanceCountdownSec)), 1.0f, kBright);
+        } else if (nextMission) {
+            line(formatText(Text::VoteNextReady, readyCount, total, tr(kMissionLabels[view.lobby.levelIndex + 1])),
+                 0.75f, kBright);
+        } else {
+            line(formatText(Text::VoteLobbyReady, readyCount, total), 0.75f, kBright);
+        }
     }
 
     void cornerChat(const net::SessionView& view) {
@@ -3021,7 +3008,7 @@ private:
             ImGuiWindowFlags_AlwaysAutoResize | (typing ? ImGuiWindowFlags_None :
                 (ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs |
                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav));
-        if (ImGui::Begin("##chat en partida", nullptr, flags)) {
+        if (ImGui::Begin("##in_game_chat", nullptr, flags)) {
             const auto skip = view.chat.size() > 6 ? view.chat.size() - 6 : 0;
             const float availW = ImGui::GetContentRegionAvail().x;
             for (std::size_t i = skip; i < view.chat.size(); ++i) {
@@ -3036,7 +3023,7 @@ private:
                 ImGui::Dummy({0, 4});
                 const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
                 ImGui::SetNextItemWidth(-1);
-                const bool submit = ImGui::InputTextWithHint("##chat", "Chat · Enter enviar / Esc cancelar",
+                const bool submit = ImGui::InputTextWithHint("##chat", tr(Text::GameChatHint),
                     chatInput_, sizeof(chatInput_), ImGuiInputTextFlags_EnterReturnsTrue);
                 if (submit && chatInput_[0] && net::validUtf8(chatInput_) && view.connected()) {
                     session_.send(net::ChatMessage{view.localId, chatInput_});
@@ -3053,20 +3040,21 @@ private:
     }
 
     void debugTab(const net::SessionView& view, const game::LocalPlayerSnapshot& local) {
-        ImGui::SeparatorText("Enlaces del motor");
+        ImGui::SeparatorText(tr(Text::EngineHooks));
         for (const auto& hook : engine_.hookStatus()) {
-            ImGui::TextColored(hook.resolved ? kCyan : kAmber, "%s", hook.name.c_str());
+            ImGui::TextColored(hook.resolved ? kCyan : kAmber, "%s",
+                               hook.title == Text::None ? hook.name.c_str() : tr(hook.title));
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", hook.detail.c_str());
+            ImGui::TextDisabled(tr(hook.detail), hook.resolvedCount, hook.totalCount);
         }
         if (local.loaded) {
             const auto& p = local.player.pos;
-            ImGui::Text("Level %u   Sector %d   (%.2f, %.2f, %.2f)", unsigned(local.levelIndex),
+            ImGui::Text(tr(Text::LevelAndSector), unsigned(local.levelIndex),
                         local.player.sectorId, p.x / 65536.0, p.y / 65536.0, p.z / 65536.0);
         } else {
-            ImGui::TextDisabled("Jugador local no disponible");
+            ImGui::TextDisabled(tr(Text::NoLocalPlayer));
         }
-        ImGui::SeparatorText("Red");
+        ImGui::SeparatorText(tr(Text::Network));
         const auto now = net::monotonicMilliseconds();
         if (view.epoch != trafficEpoch_ || view.traffic.sent < lastTraffic_.sent) {
             trafficAt_ = 0;
@@ -3084,13 +3072,13 @@ private:
             trafficAt_ = now;
             lastTraffic_ = view.traffic;
         }
-        ImGui::Text("TX %.1f pps, %llu bytes   RX %.1f pps, %llu bytes", packetsOut_,
+        ImGui::Text(tr(Text::Traffic), packetsOut_,
                     static_cast<unsigned long long>(view.traffic.bytesSent), packetsIn_,
                     static_cast<unsigned long long>(view.traffic.bytesReceived));
-        ImGui::Text("Retries %llu (%.1f%% of TX)   Reliable timeouts %llu",
+        ImGui::Text(tr(Text::Retries),
                     static_cast<unsigned long long>(view.traffic.retransmissions), loss_,
                     static_cast<unsigned long long>(view.traffic.dropped));
-        ImGui::SeparatorText("Log");
+        ImGui::SeparatorText(tr(Text::Log));
         if (ImGui::BeginChild("logs", {0, 150}, ImGuiChildFlags_Borders)) {
             const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 3;
             for (const auto& line : Logger::instance().lines()) ImGui::TextUnformatted(line.c_str());
@@ -3109,7 +3097,7 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, {0, 0, 0, 0});
         bool closeRequested = false;
-        if (ImGui::Begin("##MultijugadorMenuRapido", nullptr,
+        if (ImGui::Begin("##quick_menu", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar)) {
             const auto pos = ImGui::GetWindowPos();
             const auto sz = ImGui::GetWindowSize();
@@ -3125,13 +3113,13 @@ private:
 
             ImFont* bFont = assets.barFont ? assets.barFont : (assets.heading ? assets.heading : ImGui::GetFont());
             const float hdrSz = std::clamp(bFont->FontSize * 0.86f * sc, 16.0f, 24.0f);
-            const char* hdrText = "Multijugador · Menú rápido";
+            const char* hdrText = tr(Text::QuickMenu);
             const auto hts = bFont->CalcTextSizeA(hdrSz, FLT_MAX, 0.0f, hdrText);
             drawShadowText(draw, bFont, hdrSz,
                            {pos.x + (sz.x - hts.x) * 0.5f, pos.y + sz.y * (isVault ? 0.036f : 0.061f) - hts.y * 0.5f},
                            kNativeWhite, hdrText, 1.5f);
 
-            const char* footText = "Pulsa F9 o Esc para volver a la partida";
+            const char* footText = tr(Text::QuickMenuHelp);
             const auto fts = bFont->CalcTextSizeA(hdrSz * 0.85f, FLT_MAX, 0.0f, footText);
             drawShadowText(draw, bFont, hdrSz * 0.85f,
                            {pos.x + (sz.x - fts.x) * 0.5f, pos.y + sz.y * (isVault ? 0.962f : 0.946f) - fts.y * 0.5f},
@@ -3146,28 +3134,28 @@ private:
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 6});
             if (ImGui::BeginChild("##quick_inner", {sz.x * (x1 - x0), sz.y * (y1 - y0)},
                                   ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened)) {
-                if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.status.c_str());
+                if (!view.status.empty()) ImGui::TextColored(kCyan, "%s", view.localizedStatus().c_str());
                 const bool host = view.mode == net::SessionMode::hosting;
                 if (view.connected()) {
-                    if (host && view.lobby.inMatch && nativeActionButton("Volver todos a la sala", assets, {220, 34}, true)) {
+                    if (host && view.lobby.inMatch && nativeActionButton(tr(Text::ReturnEveryone), assets, {220, 34}, true)) {
                         session_.returnToLobby();
                     }
                     if (host && view.lobby.inMatch) ImGui::SameLine();
-                    if (nativeActionButton("Abrir sala", assets, {136, 34}, false)) setScreen(OverlayScreen::Lobby);
-                } else if (nativeActionButton("Multijugador LAN", assets, {195, 34}, true)) {
+                    if (nativeActionButton(tr(Text::OpenLobby), assets, {136, 34}, false)) setScreen(OverlayScreen::Lobby);
+                } else if (nativeActionButton(tr(Text::MultiplayerLan), assets, {195, 34}, true)) {
                     setScreen(OverlayScreen::MultiplayerHub);
                 }
                 ImGui::SameLine();
-                if (nativeActionButton("Cerrar", assets, {110, 34}, false)) closeRequested = true;
+                if (nativeActionButton(tr(Text::Close), assets, {110, 34}, false)) closeRequested = true;
                 ImGui::Spacing();
                 if (ImGui::BeginTabBar("coop")) {
                     auto tabFlag = [&](int idx) -> ImGuiTabItemFlags {
                         return requestedTab_ == idx ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
                     };
-                    if (ImGui::BeginTabItem("Ajustes", nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
-                    if (ImGui::BeginTabItem("Red LAN", nullptr, tabFlag(1))) { browser(view, assets, true); ImGui::EndTabItem(); }
-                    if (ImGui::BeginTabItem("Jugadores y chat", nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
-                    if (ImGui::BeginTabItem("Debug / Hooks", nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem(tr(Text::Settings), nullptr, tabFlag(0))) { hostTab(view, local); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem(tr(Text::LanNetwork), nullptr, tabFlag(1))) { browser(view, assets, true); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem(tr(Text::PlayersAndChat), nullptr, tabFlag(2))) { sessionTab(view, local); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem(tr(Text::Diagnostics), nullptr, tabFlag(3))) { debugTab(view, local); ImGui::EndTabItem(); }
                     requestedTab_ = -1;
                     ImGui::EndTabBar();
                 }
@@ -3254,7 +3242,7 @@ private:
     char name_[net::kMaxName + 1]{}, address_[254]{}, chat_[net::kMaxChat + 1]{};
     int hostPort_{}, joinPort_{};
     ImVec4 tint_;
-    std::string connectError_;
+    Text connectError_{Text::None};
     std::uint64_t trafficAt_{}, trafficEpoch_{};
     net::TransportStats lastTraffic_;
     double packetsIn_{}, packetsOut_{}, loss_{};

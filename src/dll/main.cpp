@@ -32,7 +32,7 @@ void bindMultiplayer(Bridge& engine, df::ui::Overlay& overlay) {
         });
         const auto hooks = engine.hookStatus();
         overlay.setNativeMultiplayerAvailable(std::any_of(hooks.begin(), hooks.end(),
-            [](const df::game::HookStatus& hook) { return hook.name == "Main menu button" && hook.resolved; }));
+            [](const df::game::HookStatus& hook) { return hook.title == df::Text::DebugMainMenuButton && hook.resolved; }));
     }
 }
 

@@ -19,6 +19,7 @@
 #include <fstream>
 #include <map>
 #include <span>
+#include <sstream>
 
 namespace df::ui {
 namespace {
@@ -349,10 +350,105 @@ GameTexture waxCell(ID3D11Device* device, Data wax, std::size_t cell, Data palet
     }
     return makeTexture(device, rgba.data(), w, h);
 }
+// KEX .kfont: "mapchar { code x y w h o  // comment ... }". The HUD font is a single row.
+HudFont loadHudFont(StoredZip& zip, ID3D11Device* device) {
+    HudFont result;
+    const auto metrics = zip.get("fonts/GLOWING_HI.kfont");
+    std::istringstream lines(std::string(metrics.begin(), metrics.end()));
+    bool inMap{};
+    int used{};
+    for (std::string line; std::getline(lines, line);) {
+        if (!inMap) {
+            inMap = line.find('{') != std::string::npos;
+            continue;
+        }
+        if (line.find('}') < line.find("//")) break;
+        std::istringstream fields(line.substr(0, line.find("//")));
+        long code{}, x{}, y{}, w{}, h{};
+        if (!(fields >> code >> x >> y >> w >> h) || code < 0 || x < 0 || w < 0 || y != 0 ||
+            x + w > 4096) continue;
+        result.glyphs[static_cast<char32_t>(code)] = {static_cast<int>(x), static_cast<int>(w)};
+        used = std::max(used, static_cast<int>(x + w));
+    }
+    const auto bytes = zip.get("fonts/GLOWING_HI.png");
+    if (bytes.empty() || !used) return {};
+    int w{}, h{};
+    auto* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
+    if (rgba && w >= used && h >= HudFont::kHeight) {
+        constexpr int kScale = 4;
+        const int outW = used * kScale, outH = HudFont::kHeight * kScale;
+        Bytes pixels(std::size_t(outW) * outH * 4);
+        for (int y = 0; y < outH; ++y) {
+            for (int x = 0; x < outW; ++x) {
+                const auto* source = rgba + (std::size_t(y / kScale) * w + x / kScale) * 4;
+                auto* target = pixels.data() + (std::size_t(y) * outW + x) * 4;
+                std::copy_n(source, 4, target);
+                // The accent marks above the letters (rows 0-7) are tall white and black
+                // placeholders: shorten them and paint them in the letter's own colours.
+                if (y / kScale >= 8 || !source[3] || source[0] != source[1] || source[1] != source[2] ||
+                    (source[0] != 0x00 && source[0] != 0xFF)) continue;
+                if (y / kScale < 4) {
+                    target[3] = 0;
+                    continue;
+                }
+                const bool fill = source[0] == 0xFF;
+                target[0] = fill ? 0xEB : 0x93;
+                target[1] = fill ? 0xAB : 0x00;
+                target[2] = 0x00;
+            }
+        }
+        result.sheet = makeTexture(device, pixels.data(), outW, outH);
+        result.sheetWidth = used;
+    }
+    stbi_image_free(rgba);
+    return result;
+}
+
+// Next code point of a UTF-8 string. The font draws capitals and small letters alike but only
+// has the accented small ones, so accented capitals map to them.
+char32_t hudCodePoint(std::string_view text, std::size_t& at) {
+    const auto lead = static_cast<unsigned char>(text[at++]);
+    const int extra = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+    char32_t code = extra ? lead & (0x3F >> extra) : lead;
+    for (int i = 0; i < extra && at < text.size(); ++i) {
+        code = (code << 6) | (static_cast<unsigned char>(text[at++]) & 0x3F);
+    }
+    if (code >= 0xC0 && code <= 0xDE && code != 0xD7) code += 0x20;
+    return code;
+}
 } // namespace
+
+float HudFont::width(std::string_view utf8) const {
+    float total{};
+    for (std::size_t at = 0; at < utf8.size();) {
+        auto glyph = glyphs.find(hudCodePoint(utf8, at));
+        if (glyph == glyphs.end()) glyph = glyphs.find(U' ');
+        if (glyph != glyphs.end()) total += static_cast<float>(glyph->second.width + 1);
+    }
+    return std::max(0.0f, total - 1.0f);
+}
+
+void HudFont::draw(ImDrawList& draw, std::string_view utf8, float x, float y, float scaleX, float scaleY,
+                   std::uint32_t tint) const {
+    if (!valid()) return;
+    const auto texture = reinterpret_cast<ImTextureID>(sheet.view.Get());
+    for (std::size_t at = 0; at < utf8.size();) {
+        const char32_t code = hudCodePoint(utf8, at);
+        auto glyph = glyphs.find(code);
+        if (glyph == glyphs.end()) glyph = glyphs.find(U' ');
+        if (glyph == glyphs.end()) continue;
+        const auto [left, w] = glyph->second;
+        if (code != U' ' && w > 0) {
+            draw.AddImage(texture, {x, y}, {x + w * scaleX, y + kHeight * scaleY},
+                          {float(left) / sheetWidth, 0.0f}, {float(left + w) / sheetWidth, 1.0f}, tint);
+        }
+        x += (w + 1) * scaleX;
+    }
+}
 
 void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* device) {
     StoredZip zip(directory / L"DarkEX.kpf");
+    hudFont = loadHudFont(zip, device);
     // Native Dark Forces Remaster uses fonts/Inter-Bold.otf for every menu screen.
     // Fonts rendered inside the datapad are condensed horizontally by 1 / 1.2 to match
     // KEX's 1.2x vertical CRT aspect stretch; titleFont and legendFont stay 1:1 screen-space.

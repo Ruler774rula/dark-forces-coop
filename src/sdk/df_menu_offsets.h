@@ -24,6 +24,9 @@ inline constexpr std::size_t kTemplateName = 0xA8;        // kexStr; lookup key
 
 // kexDarkMenuSelectableItem (0x1E0 bytes)
 inline constexpr std::size_t kItemNameData = 0x58;  // char* of the kexStr at 0x48
+inline constexpr std::size_t kItemHidden = 0x70;    // u8; set by the panel's on-open callback (0x16EB10)
+inline constexpr std::size_t kItemLabel = 0x80;     // kexStr copied from the build template at 0x1584B2
+inline constexpr std::size_t kItemHint = 0xA8;      // kexStr copied from the build template at 0x1584C2
 inline constexpr std::size_t kItemCallback = 0xD8;  // std::function<void(kexDarkMenuPanel&, unsigned)> storage
 inline constexpr std::size_t kItemCallbackImpl = 0x110;
 
@@ -33,6 +36,8 @@ inline constexpr std::size_t kPanelItems = 0x50;    // PanelEntry*
 inline constexpr std::size_t kPanelCount = 0x5C;    // uint32
 inline constexpr std::size_t kPanelSelected = 0x68; // uint32
 inline constexpr std::int32_t kMainMenuPanelId = 3;
+inline constexpr std::int32_t kPauseMenuPanelId = 5;
+inline constexpr std::size_t kPanelSlotStride = 2;  // pointers per entry of the panel array
 
 struct PanelEntry { // kexSharedPtr<kexDarkMenuItem>
     std::byte* item;
@@ -61,6 +66,8 @@ using MenuPanelAddItem_t = void (*)(void* panel, std::byte* item); // appends, t
 using MenuPanelRebuild_t = void (*)(void* panel);            // recomputes sections and name map
 using MenuCloseAll_t = void (*)(bool skipConfigSave);
 using TitleDraw_t = void (*)();
+using VoiceLanguageCode_t = const char* (*)(); // eng/fra/deu/ita/esp from the active KEX locale
+using CvarBool_t = bool (*)(const void* cvar, std::uint32_t slot);
 } // namespace fn
 
 // ---- functions -------------------------------------------------------------
@@ -79,6 +86,10 @@ inline constexpr Pattern MenuCloseAll{"MenuCloseAll",
     "48 89 5C 24 08 57 48 83 EC 20 0F B6 D9 48 8D 4C 24 38", 0x178ED0};
 inline constexpr Pattern TitleDraw{"TitleDraw",
     "40 55 48 8D 6C 24 F0 48 81 EC 10 01 00 00 48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 08 84 C0 0F 84", 0x802E0};
+inline constexpr Pattern VoiceLanguageCode{"VoiceLanguageCode",
+    "48 83 EC 28 E8 ?? ?? ?? ?? 8B 90 80 00 00 00 83 EA 01 74 3F 83 EA 01 74 2E", 0x11D1B0};
+inline constexpr Pattern CvarBool{"CvarBool",
+    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 8B F2 48 8B D9 48 8D 2D", 0x1380B0};
 } // namespace pat
 
 // ---- referenced addresses --------------------------------------------------

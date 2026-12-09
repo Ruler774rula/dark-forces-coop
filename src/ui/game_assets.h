@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 
 #include <filesystem>
+#include <map>
+#include <string_view>
 
 struct ImFont;
 struct ImDrawList;
@@ -39,6 +41,21 @@ struct CharacterFrame {
     bool flipped{}, pointSampled{true};
 };
 
+// The orange bitmap font of the in-game HUD messages (fonts/GLOWING_HI in DarkEX.kpf).
+// Widths and positions are in font texels; two texels are one pixel of the original 320x200 HUD.
+struct HudFont {
+    static constexpr int kHeight = 26;
+    struct Glyph { int x{}, width{}; };
+    GameTexture sheet; // the glyph row, pre-scaled so linear filtering keeps hard pixels
+    int sheetWidth{};
+    std::map<char32_t, Glyph> glyphs;
+
+    [[nodiscard]] bool valid() const { return sheet.view && sheetWidth > 0 && !glyphs.empty(); }
+    [[nodiscard]] float width(std::string_view utf8) const;
+    void draw(ImDrawList& draw, std::string_view utf8, float x, float y, float scaleX, float scaleY,
+              std::uint32_t tint) const;
+};
+
 class GameAssets {
 public:
     void load(const std::filesystem::path& directory, ID3D11Device* device);
@@ -61,6 +78,7 @@ public:
     std::array<GameTexture, 3> difficulty;
     std::array<GameTexture, 19> rebelCursor;
     std::array<GameTexture, 19> smallRebelCursor;
+    HudFont hudFont;
 
 private:
     struct Animation {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/localization.h"
 #include "common/thread_queue.h"
 #include "net/udp_transport.h"
 
@@ -18,6 +19,7 @@ struct SessionChatLine {
     std::string name, text;
     Color color;
     std::uint64_t receivedAt{};
+    std::uint8_t senderId{};
 };
 struct SessionView {
     SessionMode mode{SessionMode::idle};
@@ -28,6 +30,8 @@ struct SessionView {
     TransportStats traffic;
     std::deque<SessionChatLine> chat;
     std::string status;
+    Text statusKey{Text::None};
+    std::string statusArgument, statusReason;
     std::uint64_t epoch{};
     std::uint16_t gamePort{};
     bool matchJoined{};
@@ -35,6 +39,7 @@ struct SessionView {
     [[nodiscard]] bool connected() const {
         return mode == SessionMode::hosting || mode == SessionMode::client;
     }
+    [[nodiscard]] std::string localizedStatus() const;
 };
 struct SessionEvent {
     std::uint32_t generation{};
@@ -94,6 +99,7 @@ private:
     void publish();
     void emit(const Message& message);
     void logStatus(std::string status);
+    void logStatus(Text key, std::string argument = {}, std::string reason = {});
     void reset();
     void finishClient(std::string reason);
     void sendTo(Endpoint endpoint, const Message& message);

@@ -2,11 +2,14 @@
 // runtime) and an integration scan of the real Dark Forces Remaster binary.
 #include "test_framework.h"
 
+#include "common/localization.h"
 #include "common/pattern_scanner.h"
 #include "game/engine_interface.h"
+#include "game/sprite_tint.h"
 #include "net/protocol.h"
 #include "sdk/df_menu_offsets.h"
 #include "sdk/df_offsets.h"
+#include "sdk/df_sprite_offsets.h"
 #include "sdk/df_types.h"
 #include "sdk/wxx_decoder.h"
 
@@ -191,6 +194,8 @@ const std::vector<const sdk::Pattern*>& menuFunctions() {
         &sdk::menu::pat::MenuPanelRebuild,
         &sdk::menu::pat::MenuCloseAll,
         &sdk::menu::pat::TitleDraw,
+        &sdk::menu::pat::VoiceLanguageCode,
+        &sdk::menu::pat::CvarBool,
     };
     return patterns;
 }
@@ -291,6 +296,82 @@ void writeFile(const std::filesystem::path& path, const std::vector<std::uint8_t
 }
 
 } // namespace
+
+TEST("all five game languages have valid strings and matching format arguments") {
+    constexpr std::array languages{Language::english, Language::spanish, Language::french,
+                                    Language::german, Language::italian};
+    constexpr std::array keys{
+#define DF_TEXT(key, en, es, fr, de, it) Text::key,
+#include "common/strings.inc"
+#undef DF_TEXT
+    };
+    const auto formatArguments = [](std::string_view value) {
+        std::vector<std::string_view> result;
+        std::size_t offset = 0;
+        while ((offset = value.find('%', offset)) != std::string_view::npos) {
+            const auto start = offset++;
+            REQUIRE(offset < value.size());
+            if (value[offset] == '%') {
+                ++offset;
+                continue;
+            }
+            const auto end = value.find_first_of("sduf", offset);
+            REQUIRE(end != std::string_view::npos);
+            result.push_back(value.substr(start, end - start + 1));
+            offset = end + 1;
+        }
+        return result;
+    };
+    for (const auto key : keys) {
+        const auto expected = formatArguments(english(key));
+        for (const auto language : languages) {
+            const std::string_view value = text(key, language);
+            CHECK(!value.empty());
+            CHECK(net::validUtf8(value));
+            CHECK(formatArguments(value) == expected);
+        }
+    }
+    CHECK(languageFromCode("eng") == Language::english);
+    CHECK(languageFromCode("esp") == Language::spanish);
+    CHECK(languageFromCode("fra") == Language::french);
+    CHECK(languageFromCode("deu") == Language::german);
+    CHECK(languageFromCode("ita") == Language::italian);
+    CHECK(languageFromCode("") == Language::english);
+}
+
+TEST("sprite tint keeps RGBA alpha and classic palette transparency and lighting") {
+    std::array<std::uint8_t, 8> rgba{80, 120, 160, 255, 200, 150, 100, 128};
+    game::tintSpriteRgba(rgba, {0, 0, 255});
+    CHECK((rgba == std::array<std::uint8_t, 8>{0, 0, 160, 255, 0, 0, 100, 128}));
+
+    std::array<std::uint8_t, 256 * 3> palette{};
+    palette[3 * 4] = palette[3 * 4 + 2] = 63;
+    palette[3 * 5 + 2] = 63;
+    palette[3 * 40] = palette[3 * 40 + 2] = 63;
+    palette[3 * 41 + 2] = 63;
+    const auto remap = game::spritePaletteRemap(palette, {0, 0, 255});
+    CHECK_EQ(remap[0], 0);
+    CHECK_EQ(remap[4], 5);
+    CHECK_EQ(remap[40], 41);
+}
+
+TEST("the game binary resolves the sprite tint hooks at the expected addresses") {
+    if (!std::filesystem::exists(kGameBinary)) return;
+    const auto image = loadPeText(kGameBinary);
+    REQUIRE(image.has_value());
+    const PatternScanner scanner(std::span<const std::byte>(image->text.data(), image->text.size()));
+    for (const auto& pattern : {sdk::sprite::RegisterCell, sdk::sprite::DecodeCell, sdk::sprite::ReadFile}) {
+        const auto* match = scanner.findUnique(pattern.ida);
+        REQUIRE(match);
+        CHECK_EQ(image->textRva + std::size_t(match - image->text.data()), pattern.rva);
+    }
+    const auto& palette = sdk::sprite::LevelPalette;
+    const auto* match = scanner.findUnique(palette.ida);
+    REQUIRE(match);
+    CHECK_EQ(image->textRva + std::size_t(match - image->text.data()), palette.matchRva);
+    CHECK_EQ(sdk::resolveData(match, palette) - reinterpret_cast<std::uintptr_t>(image->text.data()) + image->textRva,
+             palette.rva);
+}
 
 TEST("pattern scanner finds exact matches") {
     const auto bytes = bytesOf({0x11, 0x22, 0x33, 0x44, 0x55});
@@ -407,9 +488,9 @@ TEST("SDK layouts and constants match the documented engine bytes") {
     CHECK_EQ(sdk::menu::kMainMenuPanelId, 3);
     CHECK_EQ(sdk::menu::kTemplateSize, std::size_t{0xD8});
     CHECK_EQ(sdk::menu::kPanelCount, std::size_t{0x5C});
-    CHECK_EQ(menuFunctions().size(), std::size_t{7});
+    CHECK_EQ(menuFunctions().size(), std::size_t{9});
     CHECK_EQ(menuGlobals().size(), std::size_t{12});
-    CHECK_EQ(menuFunctions().size() + menuGlobals().size(), std::size_t{19});
+    CHECK_EQ(menuFunctions().size() + menuGlobals().size(), std::size_t{21});
     for (const auto* pattern : menuFunctions()) {
         CHECK_NOT_NULL(pattern->name);
         CHECK_NOT_NULL(pattern->ida);
@@ -550,7 +631,7 @@ TEST("real game binary resolves every native main menu pattern at its exact RVA"
                       " != 0x" + std::to_string(pattern->rva));
     }
     CHECK_EQ(found, static_cast<unsigned>(menuFunctions().size() + menuGlobals().size()));
-    CHECK_EQ(found, 19u);
+    CHECK_EQ(found, 21u);
     std::printf("    resolved %u native main menu patterns\n", found);
 }
 
