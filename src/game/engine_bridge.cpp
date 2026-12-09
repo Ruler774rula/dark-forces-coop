@@ -272,6 +272,17 @@ int waxFrames(const sdk::Wax* wax, int anim) {
     return count;
 }
 
+// True when the sequence has a picture per viewing angle. Attack sequences usually do not: they
+// share one view, drawn facing whoever looks at it from any side.
+bool waxDirectional(const sdk::Wax* wax, int anim) {
+    if (!wax || anim < 0 || anim >= 32 || !wax->animOffsets[anim]) return false;
+    const auto* header = reinterpret_cast<const sdk::WaxAnim*>(reinterpret_cast<const std::byte*>(wax) + wax->animOffsets[anim]);
+    for (const auto viewOffset : header->viewOffsets) {
+        if (viewOffset != header->viewOffsets[0]) return true;
+    }
+    return false;
+}
+
 bool linksListen(sdk::Allocator* links, std::uint32_t event) {
     bool found = false;
     forEachElement<sdk::InfLink>(links, [&](sdk::InfLink* link) {
@@ -809,6 +820,17 @@ public:
         return handle;
     }
 
+    // Whether the viewer (the local player) is in front of the object, within about 80 degrees.
+    bool facesViewer(const SecObject* obj) const {
+        const SecObject* viewer = player();
+        if (!viewer || !viewer->sector || obj == viewer) return true;
+        const double dx = double(viewer->pos.x) - obj->pos.x, dz = double(viewer->pos.z) - obj->pos.z;
+        const double distance = std::hypot(dx, dz);
+        if (distance < kOne) return true;
+        const double radians = angle(obj->yaw) * 2 * std::numbers::pi / sdk::kAngleFull;
+        return (std::sin(radians) * dx + std::cos(radians) * dz) / distance > 0.17;
+    }
+
     void updateRemote(EntityHandle handle, const RemotePlayerVisual& visual) override {
         const auto found = remotes_.find(handle);
         if (found == remotes_.end() || !canCallEngine()) return;
@@ -843,6 +865,9 @@ public:
         else if ((state.flags & net::Firing) || state.animState == AnimShoot) anim = 1;
         else if (state.animState == AnimWalk) anim = 0;
         const sdk::Wax* wax = waxes_[remote.sprite];
+        // Attack and hurt sequences have one picture for every viewing angle, so seen from behind
+        // they would show the player turned towards the viewer: use the walking or standing pictures.
+        if ((anim == 1 || anim == 12) && !waxDirectional(wax, anim) && !facesViewer(obj)) anim = state.animState == AnimWalk ? 0 : 5;
         int frames = waxFrames(wax, anim);
         const bool holdIdleFrame = anim == 5 && frames == 0;
         if (!frames) frames = waxFrames(wax, anim = 0);
