@@ -1173,6 +1173,7 @@ private:
             if (playing || forceChat_) cornerChat(view);
             if (showMenuFallback_) menuFallback();
         }
+        networkNotice(view, local, assets);
         if (screen != OverlayScreen::None && assets.cursor.view) {
             const auto mousePos = ImGui::GetMousePos();
             if (mousePos.x > -1000.0f && mousePos.y > -1000.0f) {
@@ -3160,6 +3161,47 @@ private:
     }
 
     // Bottom right: the turning Alliance crest and how many want to skip.
+    // The host went quiet (the guest waits, frozen) or is gone (back to the menu in a moment).
+    void networkNotice(const net::SessionView& view, const game::LocalPlayerSnapshot& local, const GameAssets& assets) {
+        const auto leavingIn = manager_.hostLostMenuInMs();
+        const bool stalled = view.hostStalled() && view.matchJoined && local.loaded;
+        if (!leavingIn && !stalled) return;
+        std::string title, detail;
+        if (leavingIn) {
+            const bool closed = view.statusKey == Text::SessionClosed || view.statusKey == Text::HostClosedLobby;
+            title = closed ? tr(Text::NetHostClosed) : view.statusKey == Text::HostTimeout ? tr(Text::NetHostLost)
+                                                                                           : view.localizedStatus();
+            detail = tr(Text::NetBackToMenu);
+        } else {
+            const auto left = (net::kPeerTimeoutMs - std::min<std::uint64_t>(view.hostSilentMs, net::kPeerTimeoutMs) + 999) / 1000;
+            title = tr(Text::NetHostLost);
+            detail = formatText(Text::NetReconnecting, std::to_string(left).c_str());
+        }
+        const auto* vp = ImGui::GetMainViewport();
+        auto& draw = *ImGui::GetForegroundDrawList();
+        const float scale = vp->Size.y / 720.0f;
+        ImFont* heading = assets.heading ? assets.heading : ImGui::GetFont();
+        ImFont* body = assets.body ? assets.body : ImGui::GetFont();
+        const float titleSize = 30.0f * scale, bodySize = 22.0f * scale, icon = 54.0f * scale, pad = 22.0f * scale;
+        const auto titleExtent = heading->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title.c_str());
+        const auto bodyExtent = body->CalcTextSizeA(bodySize, FLT_MAX, 0.0f, detail.c_str());
+        const float textWidth = std::max(titleExtent.x, bodyExtent.x);
+        const float width = pad * 3.0f + icon + textWidth, height = std::max(icon, titleExtent.y + bodyExtent.y + 6.0f * scale) + pad * 2.0f;
+        const ImVec2 min{vp->Pos.x + (vp->Size.x - width) * 0.5f, vp->Pos.y + (vp->Size.y - height) * 0.42f};
+        const ImVec2 max{min.x + width, min.y + height};
+        draw.AddRectFilled(min, max, IM_COL32(0, 0, 0, 200), 6.0f * scale);
+        draw.AddRect(min, max, IM_COL32(200, 40, 30, 220), 6.0f * scale, 0, 2.0f * scale);
+        const float centre = (min.y + max.y) * 0.5f;
+        if (const auto* crest = rebelIcon(assets, false)) {
+            draw.AddImage(textureId(*crest), {min.x + pad, centre - icon * 0.5f}, {min.x + pad + icon, centre + icon * 0.5f});
+        }
+        const float textX = min.x + pad * 2.0f + icon;
+        const float top = centre - (titleExtent.y + 6.0f * scale + bodyExtent.y) * 0.5f;
+        drawShadowText(draw, heading, titleSize, {textX, top}, kNativeWhite, title.c_str(), 2.0f * scale);
+        drawShadowText(draw, body, bodySize, {textX, top + titleExtent.y + 6.0f * scale}, IM_COL32(235, 171, 0, 255),
+                       detail.c_str(), 1.5f * scale);
+    }
+
     void cutsceneSkipCounter(const net::SessionView& view, std::uint16_t cutscene, const GameAssets& assets) {
         const auto tally = net::skipTally(view.lobby, cutscene);
         if (!tally.watching) return;

@@ -15,9 +15,9 @@ constexpr std::size_t kHeader = 13;
 constexpr std::uint32_t kTransportMagic = 0x31504644; // DFP1
 constexpr std::uint32_t kWindow = 64;
 // Retries back off from 80 to 400 ms: a short Wi-Fi stall must not drop a player, and about
-// 7 s of silence in total matches the session timeout.
+// 10 s of silence in total matches the session timeout (kPeerTimeoutMs).
 constexpr std::uint64_t kRetryMs = 80, kMaxRetryMs = 400, kForgetMs = 20000;
-constexpr unsigned kMaxRetries = 20;
+constexpr unsigned kMaxRetries = 27;
 enum class Frame : std::uint8_t { datagram, reliable, ack };
 
 bool startWinsock() {

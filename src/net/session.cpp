@@ -9,7 +9,7 @@
 
 namespace df::net {
 namespace {
-constexpr std::uint64_t kTimeout = 7000;
+constexpr std::uint64_t kJoinTimeout = 7000;
 constexpr std::uint64_t kDiscoveryInterval = 1200;
 constexpr Endpoint kBroadcast{0xffffffffu, kDiscoveryPort};
 constexpr Endpoint kLoopbackDiscovery{0x7f000001u, kDiscoveryPort};
@@ -350,6 +350,7 @@ void CoopSession::logStatus(Text key, std::string argument, std::string reason) 
 
 void CoopSession::finishClient(std::string reason, bool byHost) {
     state_.hostLost = byHost && state_.mode == SessionMode::client;
+    state_.hostSilentMs = 0;
     state_.mode = SessionMode::closing;
     closingAt_ = now_;
     state_.localId = kNoPlayer;
@@ -887,7 +888,7 @@ void CoopSession::timers() {
         for (std::uint8_t id = 1; id < kMaxPlayers; ++id) {
             if (!members_[id]) continue;
             auto& member = *members_[id];
-            if (now_ - member.lastSeen >= kTimeout) {
+            if (now_ - member.lastSeen >= kPeerTimeoutMs) {
                 remove(id, "Connection timed out", false);
             } else if (now_ - member.lastPingTime >= 1000) {
                 member.lastPingTime = now_;
@@ -902,10 +903,12 @@ void CoopSession::timers() {
             nextLobby_ = now_ + 1000;
             broadcast(state_.lobby);
         }
-    } else if (state_.mode == SessionMode::joining && now_ - startedAt_ >= kTimeout) {
+    } else if (state_.mode == SessionMode::joining && now_ - startedAt_ >= kJoinTimeout) {
         finishClient("Join timed out");
-    } else if (state_.mode == SessionMode::client && now_ - members_[kHostId]->lastSeen >= kTimeout) {
-        finishClient("Host connection timed out");
+    } else if (state_.mode == SessionMode::client) {
+        const auto silent = now_ - members_[kHostId]->lastSeen;
+        state_.hostSilentMs = static_cast<std::uint32_t>(std::min<std::uint64_t>(silent, 0xFFFFFFFF));
+        if (silent >= kPeerTimeoutMs) finishClient("Host connection timed out");
     } else if (state_.mode == SessionMode::closing && now_ - closingAt_ >= 1800) {
         auto status = std::move(state_.status);
         const auto key = state_.statusKey;

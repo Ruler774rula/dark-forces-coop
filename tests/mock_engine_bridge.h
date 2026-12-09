@@ -193,6 +193,8 @@ struct MockEngine final : df::game::IEngineBridge {
         openMultiplayer = std::move(callback);
         ++openMultiplayerInstalls;
     }
+    bool frozen{};
+    void setNetworkFreeze(bool value) override { frozen = value; }
     // Models the pause-menu abort: mission unloaded, main menu showing.
     bool returnToMainMenu() override {
         ++menuReturns;

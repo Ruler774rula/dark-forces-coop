@@ -125,13 +125,23 @@ void CoopManager::tick(std::uint64_t nowMs) {
     const bool hostLost = view_.connected() && view_.mode == net::SessionMode::client && view_.epoch == next.epoch &&
                           view_.matchJoined && !next.connected() && next.hostLost;
     view_ = std::move(next);
+    // A lost host leaves the mission frozen with a notice for a moment, then goes to the menu.
+    if (hostLost && (local_.loaded || local_.loading)) hostLostMenuAt_ = now_ + kHostLostNoticeMs;
+    if (hostLostMenuAt_ && (view_.connected() || now_ >= hostLostMenuAt_)) {
+        hostLostMenuAt_ = 0;
+        engine_.setNetworkFreeze(false);
+        if (!view_.connected() && (local_.loaded || local_.loading)) returnToMainMenu(engine_);
+    }
+    // While the host is quiet the guest waits, frozen, for it to come back.
+    engine_.setNetworkFreeze(hostLostMenuAt_ != 0 || (view_.hostStalled() && view_.matchJoined && local_.loaded));
+    hostLostMenuInMs_.store(hostLostMenuAt_ ? static_cast<std::uint32_t>(hostLostMenuAt_ - now_) : 0,
+                            std::memory_order_release);
     if (!view_.connected() || !view_.lobby.inMatch || view_.level.sessionGeneration == 0) {
         if (wasInMatch && view_.connected() && connected_) {
             const bool ending = view_.lobby.campaignEnded && view_.lobby.rules.cutscenes && local_.loaded && local_.mapId.empty() &&
                                 local_.levelIndex == net::kCampaignLevelCount - 1;
             if (!ending || !playEnding(engine_)) returnToMainMenu(engine_);
         }
-        if (hostLost && (local_.loaded || local_.loading)) returnToMainMenu(engine_);
         if (connected_ || generation_ != 0) shutdown();
         // Leave single player with the campaign once the custom match is over.
         if (!local_.mapId.empty() && local_.inMainMenu && !local_.loading) engine_.selectMap({}, {});
@@ -207,10 +217,11 @@ bool CoopManager::updateLevel(bool hosting, bool worldReplaced) {
     if (ready_ && (!sameLevel || worldReplaced || local_.loading)) {
         clearWorld(local_.loaded && wasLoaded_ && !worldReplaced && !local_.loading);
         submit(net::ReadyState{false});
-        // Quitting the mission to the menu leaves the session. When the host does it the room is
-        // gone for everybody: the guests are sent back to their menus too.
+        // A guest quitting the mission to the menu leaves the session. The host doing it takes
+        // everybody back to the lobby.
         if (!local_.loaded && !local_.loading && local_.inMainMenu) {
-            session_.disconnect(hosting ? english(Text::HostClosedLobby) : "Returned to main menu");
+            if (hosting) session_.returnToLobby();
+            else session_.disconnect("Returned to main menu");
             return false;
         }
         campaignTransition_ = hosting;

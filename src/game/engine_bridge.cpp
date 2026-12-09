@@ -831,6 +831,8 @@ public:
         return (std::sin(radians) * dx + std::cos(radians) * dz) / distance > 0.17;
     }
 
+    void setNetworkFreeze(bool frozen) override { networkFreeze_.store(frozen, std::memory_order_release); }
+
     void updateRemote(EntityHandle handle, const RemotePlayerVisual& visual) override {
         const auto found = remotes_.find(handle);
         if (found == remotes_.end() || !canCallEngine()) return;
@@ -2099,8 +2101,18 @@ private:
                                         (b.g_.promptCount && *b.g_.promptCount != 0);
             const bool keepLive = b.inSession() && *b.g_.gameMode == 1 && !pdaOpen && nativeMenuOpen;
             b.coopPauseMenuOpen_.store(keepLive, std::memory_order_release);
-            if (keepLive && *b.g_.paused != 0) {
+            if (keepLive && *b.g_.paused != 0 && !b.frozeGame_) {
                 *b.g_.paused = 0;
+            }
+            // Waiting for a host that went quiet: hold the mission still, then let it run again.
+            if (b.networkFreeze_.load(std::memory_order_acquire) && *b.g_.gameMode == 1 && *b.g_.playerObject) {
+                if (!*b.g_.paused) {
+                    *b.g_.paused = 1;
+                    b.frozeGame_ = true;
+                }
+            } else if (b.frozeGame_) {
+                b.frozeGame_ = false;
+                if (*b.g_.gameMode == 1) *b.g_.paused = 0;
             }
         } else {
             b.coopPauseMenuOpen_.store(false, std::memory_order_release);
@@ -2625,6 +2637,8 @@ private:
 
     std::atomic<bool> tickBusy_{}, loading_{}, openMainMenuPending_{}, coopPauseMenuOpen_{}, closeMenusPending_{};
     std::atomic<int> skippedAudioPauses_{0};
+    std::atomic<bool> networkFreeze_{};
+    bool frozeGame_{}; // main thread: g_paused was set by setNetworkFreeze
     std::atomic<bool> endingPending_{false}, endingRunning_{false};
     std::atomic<bool> cutsceneVoting_{false}, skipRequested_{false}, skipGranted_{false};
     std::atomic<std::uint16_t> cutsceneId_{0};

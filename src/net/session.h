@@ -21,6 +21,10 @@ struct SessionChatLine {
     std::uint64_t receivedAt{};
     std::uint8_t senderId{};
 };
+// A peer that goes quiet is first reported as stalled, and dropped only after the give-up time:
+// a short network dip must not end the match.
+inline constexpr std::uint64_t kStallMs = 2000, kPeerTimeoutMs = 10000;
+
 struct SessionView {
     SessionMode mode{SessionMode::idle};
     std::uint8_t localId{kNoPlayer};
@@ -36,6 +40,8 @@ struct SessionView {
     std::uint16_t gamePort{};
     bool matchJoined{};
     bool hostLost{}; // a client's session ended because of the host (closed, kicked, timed out)
+    std::uint32_t hostSilentMs{}; // client: time since the host was last heard from
+    [[nodiscard]] bool hostStalled() const { return mode == SessionMode::client && hostSilentMs >= kStallMs; }
     Endpoint server{}; // client only: where the host listens
     [[nodiscard]] bool connected() const {
         return mode == SessionMode::hosting || mode == SessionMode::client;

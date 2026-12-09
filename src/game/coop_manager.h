@@ -5,6 +5,7 @@
 #include "game/interpolation.h"
 #include "net/session.h"
 
+#include <atomic>
 #include <functional>
 #include <map>
 
@@ -15,6 +16,9 @@ public:
     void tick(std::uint64_t nowMs);
     void shutdown();
     [[nodiscard]] LocalPlayerSnapshot local() const;
+    // After losing the host mid-match: milliseconds until this peer leaves for the main menu (0: not leaving).
+    [[nodiscard]] std::uint32_t hostLostMenuInMs() const { return hostLostMenuInMs_.load(std::memory_order_acquire); }
+    static constexpr std::uint64_t kHostLostNoticeMs = 3000;
     using MapResolver = std::function<std::optional<std::filesystem::path>(const net::MapRef&)>;
     void setMapResolver(MapResolver resolver) { mapResolver_ = std::move(resolver); }
 
@@ -66,6 +70,8 @@ private:
     std::optional<net::Rules> appliedRules_;
     std::uint64_t now_{}, nextPlayer_{}, nextWorld_{}, nextLoad_{}, lastLevelInstance_{}, requestedFromInstance_{};
     std::uint32_t generation_{}, playerSeq_{}, enemySeq_{};
+    std::uint64_t hostLostMenuAt_{};
+    std::atomic<std::uint32_t> hostLostMenuInMs_{};
     bool ready_{}, wasLoaded_{}, connected_{}, campaignTransition_{}, reload_{}, waitingForLoad_{}, sawUnload_{};
 };
 } // namespace df::game

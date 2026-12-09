@@ -375,14 +375,14 @@ TEST("a silent client times out and frees its slot") {
     // still acknowledges reliable lobby broadcasts.
     lobby.sim.bus.policy.dropDatagrams = true;
     std::vector<dftest::Node*> both{lobby.host.get(), quiet};
-    lobby.sim.drive(7600, both);
+    lobby.sim.drive(10600, both);
     CHECK_FALSE(lobby.host->session->view().lobby.slots[id].occupied);
     CHECK_EQ(lobby.host->session->view().status, std::string("Quiet left: Connection timed out"));
     CHECK_EQ(occupiedSlots(lobby.host->session->view().lobby), std::uint8_t{1});
 
     // Once the host stops talking, the client notices the silence too.
     lobby.sim.bus.queues[quiet->game->port()].clear();
-    lobby.sim.drive(8000, {quiet});
+    lobby.sim.drive(11000, {quiet});
     CHECK_FALSE(quiet->session->view().connected());
     CHECK_EQ(quiet->session->view().status, std::string("Host connection timed out"));
 }

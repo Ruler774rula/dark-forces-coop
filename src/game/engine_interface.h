@@ -128,6 +128,8 @@ public:
     virtual void setOpenMultiplayerCallback(std::function<void()>) {}
     // Aborts the running mission back to the main menu, like the pause menu does.
     virtual bool returnToMainMenu() { return false; }
+    // Holds the running mission still (like the pause key) while the host cannot be heard.
+    virtual void setNetworkFreeze(bool) {}
     // Ends the completed last mission of the campaign: the game's ending cutscenes (unless
     // the player turned cutscenes off) and then the main menu.
     virtual bool playEnding() { return false; }

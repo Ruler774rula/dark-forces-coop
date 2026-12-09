@@ -775,9 +775,19 @@ TEST("a guest is sent back to the main menu when the host leaves, but not when i
         rig.host->session->disconnect();
         rig.drive(1500);
         for (std::size_t i = 0; i < 2; ++i) {
+            // First a frozen mission with a notice...
             CHECK_FALSE(rig.clients[i]->session->view().connected());
+            CHECK(rig.clientEngines[i]->frozen);
+            CHECK_EQ(rig.clientEngines[i]->menuReturns, 0u);
+            CHECK_GT(rig.clientManagers[i]->hostLostMenuInMs(), 0u);
+        }
+        rig.drive(2000);
+        for (std::size_t i = 0; i < 2; ++i) {
+            // ...then the main menu.
+            CHECK_FALSE(rig.clientEngines[i]->frozen);
             CHECK_EQ(rig.clientEngines[i]->menuReturns, 1u);
             CHECK(rig.clientManagers[i]->local().inMainMenu);
+            CHECK_EQ(rig.clientManagers[i]->hostLostMenuInMs(), 0u);
         }
     }
     {
@@ -788,12 +798,12 @@ TEST("a guest is sent back to the main menu when the host leaves, but not when i
         rig.startMatch();
         REQUIRE(rig.clientEngines[0]->snapshot.loaded);
         REQUIRE(rig.host->session->kick(1));
-        rig.drive(1500);
+        rig.drive(4500);
         CHECK_EQ(rig.clientEngines[0]->menuReturns, 1u);
     }
 }
 
-TEST("the host quitting the mission to the menu closes the room for everybody") {
+TEST("the host quitting the mission to the menu takes everybody back to the lobby") {
     Rig rig;
     rig.start(identity("Host"));
     rig.addClient(identity("C1"), 10 * one);
@@ -805,12 +815,41 @@ TEST("the host quitting the mission to the menu closes the room for everybody") 
     rig.hostEngine.abortToMainMenu();
     rig.drive(1500);
 
-    CHECK_FALSE(rig.host->session->view().connected());
-    CHECK_EQ(rig.host->session->view().status, std::string("Host stopped the lobby"));
+    CHECK(rig.host->session->view().connected());
+    CHECK_FALSE(rig.host->session->view().lobby.inMatch);
     for (std::size_t i = 0; i < 2; ++i) {
-        CHECK_FALSE(rig.clients[i]->session->view().connected());
+        CHECK(rig.clients[i]->session->view().connected());
+        CHECK_FALSE(rig.clients[i]->session->view().lobby.inMatch);
         CHECK_EQ(rig.clientEngines[i]->menuReturns, 1u);
     }
+}
+
+TEST("a guest freezes while the host is quiet and carries on when it is heard again") {
+    Rig rig;
+    rig.start(identity("Host"));
+    auto& client = rig.addClient(identity("C1"), 10 * one);
+    rig.drive(1300);
+    rig.startMatch();
+    REQUIRE(client.snapshot.loaded);
+
+    // Four seconds without the host: the guest is stalled, frozen, and still in the session.
+    for (unsigned elapsed = 0; elapsed <= 4000; elapsed += 5) {
+        rig.clients[0]->session->tick(rig.sim.now);
+        rig.clientManagers[0]->tick(rig.sim.now);
+        rig.sim.now += 5;
+    }
+    const auto stalled = rig.clients[0]->session->view();
+    CHECK(stalled.connected());
+    CHECK(stalled.hostStalled());
+    CHECK(client.frozen);
+    CHECK_EQ(client.menuReturns, 0u);
+
+    rig.drive(1500);
+    CHECK(rig.clients[0]->session->view().connected());
+    CHECK_FALSE(rig.clients[0]->session->view().hostStalled());
+    CHECK_FALSE(client.frozen);
+    CHECK(client.snapshot.loaded);
+    CHECK(rig.host->session->view().lobby.inMatch);
 }
 
 TEST("returning the session to the lobby aborts every engine to the main menu") {
