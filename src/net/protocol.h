@@ -40,7 +40,10 @@ struct MapRef {
     [[nodiscard]] bool custom() const { return !name.empty(); }
     bool operator==(const MapRef&) const = default;
 };
-struct Vec3 { Fixed x{}, y{}, z{}; };
+struct Vec3 {
+    Fixed x{}, y{}, z{};
+    bool operator==(const Vec3&) const = default;
+};
 enum PlayerFlags : std::uint8_t { Alive = 1, Firing = 2, InLevel = 4 };
 
 struct Rules {
@@ -103,7 +106,12 @@ struct WorldInfEvent {
     std::uint8_t senderId{}, eventType{};
     std::int32_t sectorId{}, wallId{}, targetId{}, msgType{}, param{};
 };
-struct ElevatorState { std::int32_t id{}; Fixed height{}; std::uint8_t state{}; };
+struct ElevatorState {
+    std::int32_t id{};
+    Fixed height{};
+    std::uint8_t state{};
+    bool operator==(const ElevatorState&) const = default;
+};
 struct ElevatorSync { std::vector<ElevatorState> elevators; };
 enum class ItemKind : std::uint8_t { Key, Goal, Item, Weapon };
 struct ItemKeyGoalEvent {
@@ -119,6 +127,7 @@ struct EnemyState {
     std::uint8_t animState{}, frame{};
     std::uint16_t hp{};
     std::uint8_t flags{};
+    bool operator==(const EnemyState&) const = default;
 };
 struct EnemySnapshot { std::uint32_t seq{}, timestampMs{}; std::vector<EnemyState> enemies; };
 struct EnemyDamageEvent {

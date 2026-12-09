@@ -54,6 +54,8 @@ void CoopManager::forgetRemote(std::size_t id, bool handlesValid) {
 void CoopManager::clearWorld(bool handlesValid) {
     for (std::size_t id = 0; id < remotes_.size(); ++id) forgetRemote(id, handlesValid);
     enemies_.clear();
+    enemyDelta_.clear();
+    elevatorDelta_.clear();
     deferred_.clear();
     ready_ = false;
     nextPlayer_ = nextWorld_ = nextLoad_ = 0;
@@ -408,12 +410,17 @@ void CoopManager::publishSnapshots() {
     }
     engine_.redirectEnemyTargets(assignments);
 
-    for (std::size_t i = 0; i < enemies.size(); i += net::kMaxEnemies) {
-        const auto end = std::min(i + net::kMaxEnemies, enemies.size());
+    auto changed = enemies;
+    std::erase_if(changed, [&](const auto& enemy) { return !enemyDelta_.due(enemy.enemyNetId, enemy, now_); });
+    for (std::size_t i = 0; i < changed.size(); i += net::kMaxEnemies) {
+        const auto end = std::min(i + net::kMaxEnemies, changed.size());
         submit(net::EnemySnapshot{++enemySeq_, static_cast<std::uint32_t>(now_),
-            {enemies.begin() + i, enemies.begin() + end}});
+            {changed.begin() + i, changed.begin() + end}});
     }
-    const auto elevators = engine_.sampleElevators();
+    auto elevators = engine_.sampleElevators();
+    std::erase_if(elevators, [&](const auto& elevator) {
+        return !elevatorDelta_.due(static_cast<std::uint32_t>(elevator.id), elevator, now_);
+    });
     for (std::size_t i = 0; i < elevators.size(); i += net::kMaxElevators) {
         const auto end = std::min(i + net::kMaxElevators, elevators.size());
         submit(net::ElevatorSync{{elevators.begin() + i, elevators.begin() + end}});

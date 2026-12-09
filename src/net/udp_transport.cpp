@@ -14,7 +14,9 @@ namespace {
 constexpr std::size_t kHeader = 13;
 constexpr std::uint32_t kTransportMagic = 0x31504644; // DFP1
 constexpr std::uint32_t kWindow = 64;
-constexpr std::uint64_t kRetryMs = 80, kForgetMs = 20000;
+// Retries back off from 80 to 400 ms: a short Wi-Fi stall must not drop a player, and about
+// 7 s of silence in total matches the session timeout.
+constexpr std::uint64_t kRetryMs = 80, kMaxRetryMs = 400, kForgetMs = 20000;
 constexpr unsigned kMaxRetries = 20;
 enum class Frame : std::uint8_t { datagram, reliable, ack };
 
@@ -272,7 +274,7 @@ std::vector<ReceivedPacket> UdpTransport::poll(std::uint64_t now) {
         bool exhausted{};
         for (auto& [seq, pending] : peer.pending) {
             (void)seq;
-            if (now - pending.sentAt < kRetryMs) continue;
+            if (now - pending.sentAt < std::min(kRetryMs << std::min(pending.retries, 3u), kMaxRetryMs)) continue;
             if (pending.retries == kMaxRetries) {
                 ++stats_.dropped;
                 exhausted = true;

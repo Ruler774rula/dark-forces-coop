@@ -391,7 +391,7 @@ TEST("joining an address with no host times out cleanly") {
     dftest::Sim sim;
     auto client = dftest::makeNode(sim.bus);
     REQUIRE(client->session->join({0x7f000001u, 42999}, identity("Lonely")));
-    sim.drive(3000, {client.get()});
+    sim.drive(7600, {client.get()});
     const auto view = client->session->view();
     CHECK_FALSE(view.connected());
     CHECK(view.status == "Reliable delivery timed out" || view.status == "Join timed out");
@@ -730,3 +730,21 @@ TEST("mission complete ready vote advances immediately when all ready, after 30s
 }
 
 DFTEST_MAIN
+
+TEST("a few seconds of network stall do not drop a player") {
+    dftest::Sim sim;
+    auto host = dftest::makeNode(sim.bus);
+    auto client = dftest::makeNode(sim.bus);
+    REQUIRE(host->session->host(42800, identity("Host"), {}, 0, 1, false));
+    REQUIRE(client->session->join({0x7f000001u, 42800}, identity("Guest")));
+    sim.drive(500, {host.get(), client.get()});
+    REQUIRE(client->session->view().connected());
+
+    // The guest goes silent while the host has a reliable message waiting for it.
+    host->session->send(ChatMessage{0, "still there?"});
+    sim.drive(4000, {host.get()});
+    CHECK_EQ(occupiedSlots(host->session->view().lobby), std::uint8_t{2});
+    sim.drive(1000, {host.get(), client.get()});
+    CHECK_EQ(occupiedSlots(host->session->view().lobby), std::uint8_t{2});
+    CHECK(client->session->view().connected());
+}

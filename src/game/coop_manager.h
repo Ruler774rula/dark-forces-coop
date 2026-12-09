@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/delta_filter.h"
 #include "game/engine_interface.h"
 #include "game/interpolation.h"
 #include "net/session.h"
@@ -24,7 +25,8 @@ private:
         std::uint32_t incarnation{};
     };
     struct EnemyTrack {
-        SnapshotInterpolator snapshots{60, 0};
+        // Two snapshot periods behind, so one late or lost datagram does not freeze the enemy.
+        SnapshotInterpolator snapshots{100, 0};
         EnemyState state;
         std::uint64_t seenAt{};
     };
@@ -52,6 +54,10 @@ private:
     // Survives level changes so join and leave are announced once.
     std::array<std::pair<std::uint32_t, std::string>, net::kMaxPlayers> roster_{};
     std::map<std::uint32_t, EnemyTrack> enemies_;
+    // Host side. Clients drop an enemy unheard for 1500 ms, and only correct an elevator
+    // after being told twice, at least 250 ms apart.
+    DeltaFilter<net::EnemyState> enemyDelta_{150, 500};
+    DeltaFilter<net::ElevatorState> elevatorDelta_{500, 500};
     std::array<std::optional<std::uint64_t>, net::kMaxPlayers> respawnAt_{};
     std::array<bool, net::kMaxPlayers> respawnIssued_{};
     std::deque<net::SessionEvent> deferred_;

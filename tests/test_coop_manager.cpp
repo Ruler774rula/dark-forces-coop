@@ -866,3 +866,38 @@ TEST("a peer without the lobby map does not load another level instead") {
 }
 
 DFTEST_MAIN
+
+TEST("an idle world costs little bandwidth and still reaches every client") {
+    Rig rig;
+    rig.start(identity("Host"));
+    rig.addClient(identity("C1"), 10 * one);
+    rig.drive(1300);
+    rig.startMatch();
+
+    // The size of a large mission (Talay: 100 enemies, 51 elevators).
+    for (int i = 0; i < 100; ++i) {
+        rig.hostEngine.enemySamples.push_back({static_cast<std::uint32_t>(i),
+            {static_cast<Fixed>(i * one), 0, 0}, 0, -1, 0, 0, 10, 0});
+    }
+    for (int i = 0; i < 51; ++i) rig.hostEngine.elevatorSamples.push_back({i, 0, 0});
+    rig.drive(2000);
+
+    const auto before = rig.host->session->view().traffic.bytesSent;
+    rig.drive(4000);
+    const auto perSecond = (rig.host->session->view().traffic.bytesSent - before) / 4;
+    std::printf("    idle world, host to one client: %llu bytes/s\n", static_cast<unsigned long long>(perSecond));
+    CHECK_LT(perSecond, std::uint64_t{20000});
+    REQUIRE(!rig.clientEngines[0]->enemySnapshots.empty());
+    CHECK_EQ(rig.clientEngines[0]->enemySnapshots.back().size(), std::size_t{100});
+
+    // A change travels at once.
+    rig.hostEngine.enemySamples[7].pos.x = 500 * one;
+    rig.hostEngine.enemySamples[7].hp = 3;
+    rig.drive(400);
+    const auto& latest = rig.clientEngines[0]->enemySnapshots.back();
+    const auto moved = std::find_if(latest.begin(), latest.end(),
+        [](const EnemyState& enemy) { return enemy.enemyNetId == 7; });
+    REQUIRE(moved != latest.end());
+    CHECK_EQ(moved->hp, 3);
+    CHECK_EQ(moved->pos.x, static_cast<Fixed>(500 * one));
+}
