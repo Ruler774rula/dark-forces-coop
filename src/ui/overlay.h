@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <memory>
 
-namespace df { class MapLibrary; }
+namespace df { class MapLibrary; class CharacterLibrary; }
 namespace df::game { class CoopManager; class IEngineBridge; }
 namespace df::net { class CoopSession; }
 
@@ -12,7 +12,7 @@ enum class OverlayScreen { None, MultiplayerHub, ServerBrowser, Lobby, QuickMenu
 class Overlay {
 public:
     Overlay(net::CoopSession& session, game::CoopManager& manager, const game::IEngineBridge& engine,
-            MapLibrary& maps, std::filesystem::path configPath);
+            MapLibrary& maps, CharacterLibrary& characters, std::filesystem::path configPath);
     ~Overlay();
     bool install();
     void shutdown();

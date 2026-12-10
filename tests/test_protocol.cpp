@@ -187,6 +187,7 @@ void expectIdentity(const Identity& actual, const Identity& expected) {
     CHECK_EQ(actual.name, expected.name);
     CHECK_EQ(actual.sprite, expected.sprite);
     CHECK_EQ(actual.color, expected.color);
+    CHECK_EQ(actual.character, expected.character);
 }
 
 void expectVec(const Vec3& actual, const Vec3& expected) {

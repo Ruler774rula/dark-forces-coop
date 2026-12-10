@@ -1,12 +1,14 @@
 #include "ui/overlay.h"
 #include "ui/game_assets.h"
 
+#include "common/character_library.h"
 #include "common/config.h"
 #include "common/logger.h"
 #include "common/localization.h"
 #include "common/map_library.h"
 #include "common/thread_queue.h"
 #include "game/coop_manager.h"
+#include "net/character_download.h"
 #include "net/map_transfer.h"
 
 #include <winsock2.h>
@@ -294,10 +296,11 @@ void theme() {
 class Overlay::Impl {
 public:
     Impl(net::CoopSession& session, game::CoopManager& manager, const game::IEngineBridge& engine,
-         MapLibrary& maps, std::filesystem::path configPath)
-        : maps_(maps), downloader_(maps), session_(session), manager_(manager), engine_(engine),
+         MapLibrary& maps, CharacterLibrary& characters, std::filesystem::path configPath)
+        : maps_(maps), characters_(characters), downloader_(maps), session_(session), manager_(manager), engine_(engine),
           configPath_(std::move(configPath)),
           config_(Config::load(configPath_)) {
+        characterList_ = characters_.list();
         std::snprintf(name_, sizeof(name_), "%s", config_.identity.name.c_str());
         std::snprintf(address_, sizeof(address_), "%s", config_.lastIp.c_str());
         hostPort_ = joinPort_ = config_.port;
@@ -841,6 +844,12 @@ private:
                     session_.startWorker();
                     setScreen(OverlayScreen::Lobby);
                 }
+            } else if (verb == "getchars") {
+                characterDownloader_.start();
+            } else if (verb == "charlist") {
+                openCharacterList_ = true;
+            } else if (verb == "morechars") {
+                openMoreCharacters_ = true;
             } else if (verb == "download") {
                 const auto view = session_.view();
                 if (const auto missing = missingMap(view.lobby)) downloader_.start(view.server, *missing);
@@ -1564,6 +1573,10 @@ private:
     }
 
     void readProfile() {
+        if (config_.identity.character && !findCharacter(config_.identity.character)) {
+            characterList_ = characters_.list();
+            if (!findCharacter(config_.identity.character)) config_.identity.character = 0; // the file is gone
+        }
         config_.identity.name = name_;
         config_.identity.color = {static_cast<std::uint8_t>(tint_.x * 255 + 0.5f),
                                   static_cast<std::uint8_t>(tint_.y * 255 + 0.5f),
@@ -1586,9 +1599,14 @@ private:
         if (ImGui::SliderInt(tr(Text::MaxPlayers), &maxPlayers, 2, static_cast<int>(net::kMaxPlayers))) {
             config_.rules.maxPlayers = static_cast<std::uint8_t>(maxPlayers);
         }
-        int sprite = config_.identity.sprite;
-        if (ImGui::Combo(tr(Text::Character), &sprite, translatedLabels(kCharacterLabels).data(), static_cast<int>(kCharacterLabels.size()))) {
-            config_.identity.sprite = static_cast<std::uint8_t>(sprite);
+        {
+            const auto choices = characterChoices();
+            int picked = static_cast<int>(currentCharacter(choices));
+            std::vector<const char*> names;
+            for (const auto& choice : choices) names.push_back(choice.label.c_str());
+            if (ImGui::Combo(tr(Text::Character), &picked, names.data(), static_cast<int>(names.size()))) {
+                chooseCharacter(choices[static_cast<std::size_t>(picked)]);
+            }
         }
         ImGui::ColorEdit3(tr(Text::CustomColor), &tint_.x, ImGuiColorEditFlags_NoInputs);
         ImGui::SeparatorText(tr(Text::RoomSettings));
@@ -1673,7 +1691,7 @@ private:
                     continue;
                 }
                 ImGui::TextColored(color(slot.identity.color), "%s", slot.identity.name.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(tr(kCharacterLabels[slot.identity.sprite]));
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(characterLabel(slot.identity).c_str());
                 ImGui::TableNextColumn(); ImGui::Text("%u / %u", unsigned(slot.health), unsigned(slot.shields));
                 ImGui::TableNextColumn(); ImGui::Text("%u ms", unsigned(slot.pingMs));
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(slot.alive ? tr(Text::Alive) : tr(Text::Dead));
@@ -2169,7 +2187,7 @@ private:
                     if (assets.mono) ImGui::PushFont(assets.mono);
                     const float pingW = ImGui::CalcTextSize(pingBuf).x;
                     if (assets.mono) ImGui::PopFont();
-                    ImGui::TextColored(kMutedGreen, "%s", tr(kCharacterLabels[slot.identity.sprite]));
+                    ImGui::TextColored(kMutedGreen, "%s", characterLabel(slot.identity).c_str());
                     ImGui::SameLine(std::max(120.0f, ImGui::GetWindowContentRegionMax().x - pingW - 2.0f));
                     if (assets.mono) ImGui::PushFont(assets.mono);
                     ImGui::TextDisabled("%s", pingBuf);
@@ -2249,7 +2267,7 @@ private:
                     ImGui::TextColored(tint, "%s", target.identity.name.c_str());
                     if (assets.button) ImGui::PopFont();
                     ImGui::TextColored(kMutedGreen, "%s  ·  %u ms  ·  %s",
-                        tr(kCharacterLabels[target.identity.sprite]), unsigned(target.pingMs),
+                        characterLabel(target.identity).c_str(), unsigned(target.pingMs),
                         isHostSlot ? tr(Text::HostUpper) : target.lobbyReady ? tr(Text::ReadyUpper) : tr(Text::WaitingUpper));
                     const auto lineMin = ImGui::GetCursorScreenPos();
                     ImGui::GetWindowDrawList()->AddLine(lineMin,
@@ -2291,46 +2309,103 @@ private:
         }
     }
 
-    void characterPreview(const net::SessionView& view, GameAssets& assets) {
+    enum class Glyph { none, left, right };
+
+    // A small flat button drawn at an exact spot: the turntable controls on the preview and the arrows of the
+    // character selector.
+    bool chipButton(const char* id, ImVec2 min, ImVec2 size, Glyph glyph, const char* text = nullptr, bool selected = false) {
+        ImGui::SetCursorScreenPos(min);
+        bool pressed = ImGui::InvisibleButton(id, size);
+        const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused();
+        if (!pressed && focused && !ImGui::GetIO().WantTextInput &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+            pressed = true;
+        }
+        const bool ring = focused && ImGui::GetIO().NavVisible;
+        auto& draw = *ImGui::GetWindowDrawList();
+        const ImVec2 max{min.x + size.x, min.y + size.y};
+        draw.AddRectFilled(min, max, selected ? IM_COL32(0, 112, 0, 240) : hovered ? IM_COL32(0, 70, 0, 235) : IM_COL32(0, 30, 0, 215), 3.0f);
+        draw.AddRect(min, max, ring ? IM_COL32(58, 232, 66, 255) : (hovered || selected) ? kNativeGreenBar : kNativeGreenBorder,
+                     3.0f, 0, ring ? 2.0f : 1.0f);
+        const ImU32 ink = (hovered || selected) ? kNativeWhite : IM_COL32(165, 210, 165, 255);
+        const ImVec2 c{(min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f};
+        const float r = std::min(size.x, size.y) * 0.22f;
+        if (glyph == Glyph::left) draw.AddTriangleFilled({c.x + r * 0.6f, c.y - r}, {c.x + r * 0.6f, c.y + r}, {c.x - r * 0.8f, c.y}, ink);
+        if (glyph == Glyph::right) draw.AddTriangleFilled({c.x - r * 0.6f, c.y - r}, {c.x + r * 0.8f, c.y}, {c.x - r * 0.6f, c.y + r}, ink);
+        if (text) {
+            const auto ts = ImGui::CalcTextSize(text);
+            draw.PushClipRect({min.x + 3.0f, min.y}, {max.x - 3.0f, max.y}, true);
+            draw.AddText({std::max(min.x + 4.0f, c.x - ts.x * 0.5f), c.y - ts.y * 0.5f}, ink, text);
+            draw.PopClipRect();
+        }
+        return pressed;
+    }
+
+    // The preview is a small turntable: arrows on both sides turn it, and so does dragging across the sprite.
+    void characterPreview(const net::SessionView& view, GameAssets& assets, float height) {
         const bool inspecting = inspectSlot_ >= 0 && inspectSlot_ < static_cast<int>(view.lobby.slots.size()) &&
                                 view.lobby.slots[inspectSlot_].occupied;
-        const std::uint8_t displaySprite = inspecting ? view.lobby.slots[inspectSlot_].identity.sprite
-                                                      : config_.identity.sprite;
+        const net::Identity& shown = inspecting ? view.lobby.slots[inspectSlot_].identity : config_.identity;
+        const CharacterEntry* custom = findCharacter(shown.character);
         const ImVec4 displayTint = inspecting ? color(view.lobby.slots[inspectSlot_].identity.color) : tint_;
 
         const auto p = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float height = std::clamp(ImGui::GetContentRegionAvail().y - (inspecting ? 236.0f : 210.0f), 118.0f, 275.0f);
         const ImVec2 end{p.x + width, p.y + height};
+        const float stageBottom = end.y;
+        const float stageHeight = height;
+
+        ImGui::SetNextItemAllowOverlap();
+        ImGui::InvisibleButton("##turntable", {width, stageHeight});
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (ImGui::IsItemActive()) {
+            // WAX views advance with the character turning to the viewer's left.
+            previewDrag_ += ImGui::GetIO().MouseDelta.x;
+            for (; previewDrag_ <= -22.0f; previewDrag_ += 22.0f) previewDirection_ = (previewDirection_ + 1) % 8;
+            for (; previewDrag_ >= 22.0f; previewDrag_ -= 22.0f) previewDirection_ = (previewDirection_ + 7) % 8;
+        } else {
+            previewDrag_ = 0.0f;
+        }
+
         auto& draw = *ImGui::GetWindowDrawList();
         draw.AddRectFilled(p, end, IM_COL32(0, 18, 0, 255), 2);
-        draw.PushClipRect(p, end, true);
+        draw.PushClipRect(p, {end.x, stageBottom}, true);
         constexpr auto grid = IM_COL32(24, 148, 32, 42);
-        const ImVec2 center{p.x + width * 0.5f, p.y + height * 0.48f};
-        for (float x = center.x - 20; x > p.x; x -= 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
-        for (float x = center.x; x < end.x; x += 20) draw.AddLine({x, p.y}, {x, end.y}, grid);
-        for (float y = p.y + 10; y < end.y; y += 20) draw.AddLine({p.x, y}, {end.x, y}, grid);
-        draw.AddEllipse({center.x, end.y - height * 0.13f}, {width * 0.27f, height * 0.068f},
-                        IM_COL32(36, 200, 44, 120), 0, 2.0f);
-        if (const auto* frame = assets.character(displaySprite, previewPose_, previewDirection_,
-                                                  ImGui::GetTime() - previewStarted_)) {
+        const float groundY = stageBottom - stageHeight * 0.10f;
+        const float centerX = p.x + width * 0.5f;
+        for (float x = centerX - 20; x > p.x; x -= 20) draw.AddLine({x, p.y}, {x, stageBottom}, grid);
+        for (float x = centerX; x < end.x; x += 20) draw.AddLine({x, p.y}, {x, stageBottom}, grid);
+        for (float y = p.y + 10; y < stageBottom; y += 20) draw.AddLine({p.x, y}, {end.x, y}, grid);
+        draw.AddEllipse({centerX, groundY}, {width * 0.25f, std::max(4.0f, stageHeight * 0.06f)}, IM_COL32(36, 200, 44, 120), 0, 2.0f);
+        const auto* frame = custom ? assets.character(*custom, previewPose_, previewDirection_, ImGui::GetTime() - previewStarted_)
+                                   : assets.character(shown.sprite, previewPose_, previewDirection_, ImGui::GetTime() - previewStarted_);
+        if (frame) {
             const float resolution = frame->pointSampled ? 1.0f : 2.0f;
             const float w = frame->texture.width / resolution;
             const float h = frame->texture.height / resolution;
             const float canvasW = static_cast<float>(frame->canvasRight - frame->canvasLeft);
             const float canvasH = static_cast<float>(frame->canvasBottom - frame->canvasTop);
-            const float scale = std::min(height * 0.80f / canvasH, width * 0.80f / canvasW);
-            const ImVec2 min{center.x + (frame->offsetX - frame->canvasLeft - canvasW * 0.5f) * scale,
-                end.y - height * 0.13f + (frame->offsetY - frame->canvasBottom) * scale};
+            const float scale = std::min(stageHeight * 0.82f / canvasH, width * 0.80f / canvasW);
+            const ImVec2 min{centerX + (frame->offsetX - frame->canvasLeft - canvasW * 0.5f) * scale,
+                groundY + (frame->offsetY - frame->canvasBottom) * scale};
             const ImVec4 tint{0.29f + displayTint.x * 0.71f, 0.29f + displayTint.y * 0.71f,
                               0.29f + displayTint.z * 0.71f, 1};
             assets.drawCharacter(draw, *frame, min, {min.x + w * scale, min.y + h * scale},
                                  ImGui::ColorConvertFloat4ToU32(tint));
         } else {
-            draw.AddText({p.x + 14, center.y}, IM_COL32(150, 185, 150, 255), tr(Text::PreviewUnavailable));
+            draw.AddText({p.x + 14, p.y + stageHeight * 0.45f}, IM_COL32(150, 185, 150, 255), tr(Text::PreviewUnavailable));
         }
         draw.PopClipRect();
+
+        constexpr float chip = 22.0f;
+        const float chipY = p.y + (height - chip) * 0.5f;
+        if (chipButton("##rotL", {p.x + 5.0f, chipY}, {chip, chip}, Glyph::left)) previewDirection_ = (previewDirection_ + 1) % 8;
+        ImGui::SetItemTooltip("%s", tr(Text::Rotate));
+        if (chipButton("##rotR", {end.x - 5.0f - chip, chipY}, {chip, chip}, Glyph::right)) previewDirection_ = (previewDirection_ + 7) % 8;
+        ImGui::SetItemTooltip("%s", tr(Text::Rotate));
         draw.AddRect(p, end, kNativeGreenBorder, 2, 0, 1.5f);
+        ImGui::SetCursorScreenPos(p);
         ImGui::Dummy({width, height});
         if (inspecting) {
             ImGui::TextColored(kAmber, tr(Text::Inspecting), view.lobby.slots[inspectSlot_].identity.name.c_str());
@@ -2339,50 +2414,97 @@ private:
         }
     }
 
+    // Character, then the extra pack's state, then the name and color the other players see.
     void lobbyProfile(const net::SessionView& view, GameAssets& assets) {
+        scanMaps();
         groupTitle(tr(Text::CharacterUpper), &assets);
-        characterPreview(view, assets);
-        ImGui::Dummy({0, 3});
-        // WAX views advance with the character turning to the viewer's left, as the left arrow does.
-        if (nativeArrowButton("##rotL", assets, true, 26.0f)) previewDirection_ = (previewDirection_ + 1) % 8;
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kMutedGreen, tr(Text::Rotate));
-        ImGui::SameLine();
-        if (nativeArrowButton("##rotR", assets, false, 26.0f)) previewDirection_ = (previewDirection_ + 7) % 8;
-        ImGui::SameLine(0.0f, 12.0f);
-        const std::array poses{tr(Text::Idle), tr(Text::Walk), tr(Text::Fire)};
-        auto pose = static_cast<int>(previewPose_);
-        ImGui::SetNextItemWidth(std::max(105.0f, ImGui::GetContentRegionAvail().x));
-        if (ImGui::Combo("##pose", &pose, poses.data(), static_cast<int>(poses.size()))) {
-            previewPose_ = static_cast<unsigned>(pose);
-            previewStarted_ = ImGui::GetTime();
-        }
-        ImGui::Dummy({0, 2});
+        const auto& style = ImGui::GetStyle();
+        const bool inspecting = inspectSlot_ >= 0 && inspectSlot_ < static_cast<int>(view.lobby.slots.size()) &&
+                                view.lobby.slots[inspectSlot_].occupied;
+        constexpr float selectorHeight = 28.0f, packHeight = 24.0f, swatchHeight = 24.0f;
+        const float below = selectorHeight + packHeight + 5.0f + ImGui::GetFrameHeight() +
+                            std::max(swatchHeight, ImGui::GetFrameHeight()) + 5 * style.ItemSpacing.y +
+                            (inspecting ? ImGui::GetFrameHeight() + style.ItemSpacing.y : 0.0f) + 1.0f;
+        characterPreview(view, assets, std::clamp(ImGui::GetContentRegionAvail().y - below, 64.0f, 300.0f));
         ImGui::BeginDisabled(view.lobby.inMatch);
-        ImGui::SetNextItemWidth(-74);
-        bool changed = ImGui::InputText(tr(Text::Name), name_, sizeof(name_));
-        const auto sprite = config_.identity.sprite;
-        if (nativeArrowButton("##charL", assets, true, 26.0f)) {
-            config_.identity.sprite = static_cast<std::uint8_t>((sprite + kCharacterLabels.size() - 1) % kCharacterLabels.size());
-            inspectSlot_ = -1;
+        bool changed{};
+
+        // Character: the arrows step through the list, the name opens all of it.
+        const auto choices = characterChoices();
+        const auto picked = currentCharacter(choices);
+        std::size_t next = picked;
+        const bool extra = picked >= kCharacterLabels.size();
+        const auto boxMin = ImGui::GetCursorScreenPos();
+        const float boxWidth = ImGui::GetContentRegionAvail().x;
+        const ImVec2 boxMax{boxMin.x + boxWidth, boxMin.y + selectorHeight};
+        constexpr float chip = 22.0f;
+        const float side = chip + 6.0f;
+        ImGui::SetCursorScreenPos({boxMin.x + side, boxMin.y});
+        bool open = ImGui::InvisibleButton("##charPick", {std::max(1.0f, boxWidth - 2 * side), selectorHeight});
+        const bool hovered = ImGui::IsItemHovered();
+        if (!open && ImGui::IsItemFocused() && !ImGui::GetIO().WantTextInput &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+            open = true;
         }
-        ImGui::SameLine();
-        const float labelSpace = std::max(80.0f, ImGui::GetContentRegionAvail().x - 36.0f);
-        const auto charLabel = tr(kCharacterLabels[config_.identity.sprite]);
-        const auto textSz = ImGui::CalcTextSize(charLabel);
-        const auto labelPos = ImGui::GetCursorScreenPos();
-        drawShadowText(*ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(),
-                       {labelPos.x + std::max(0.0f, (labelSpace - textSz.x) * 0.5f), labelPos.y + 4.0f},
-                       kNativeWhite, charLabel, 1.0f);
-        ImGui::Dummy({labelSpace, 26.0f});
-        ImGui::SameLine();
-        if (nativeArrowButton("##charR", assets, false, 26.0f)) {
-            config_.identity.sprite = static_cast<std::uint8_t>((sprite + 1) % kCharacterLabels.size());
-            inspectSlot_ = -1;
+        if (open || std::exchange(openCharacterList_, false)) {
+            characterFilter_[0] = 0;
+            ImGui::OpenPopup("##charList");
         }
-        changed |= sprite != config_.identity.sprite;
-        ImGui::Dummy({0, 2});
+        {
+            auto& draw = *ImGui::GetWindowDrawList();
+            draw.AddRectFilled(boxMin, boxMax, hovered ? IM_COL32(0, 52, 0, 235) : kNativeGreenInset, 3.0f);
+            draw.AddRect(boxMin, boxMax, hovered ? kNativeGreenBar : kNativeGreenBorder, 3.0f, 0, 1.5f);
+            // Dot (extra pack), name and the drop-down caret, centered together and clipped between the arrows.
+            const auto& label = choices[picked].label;
+            const float dotRoom = extra ? 11.0f : 0.0f;
+            const float textRoom = boxWidth - 2 * side - dotRoom - 18.0f;
+            const float textWidth = std::min(ImGui::CalcTextSize(label.c_str()).x, std::max(0.0f, textRoom));
+            const float groupX = boxMin.x + (boxWidth - (dotRoom + textWidth + 14.0f)) * 0.5f;
+            const float middle = boxMin.y + selectorHeight * 0.5f;
+            if (extra) draw.AddCircleFilled({groupX + 3.5f, middle}, 3.5f, IM_COL32(255, 204, 71, 255));
+            draw.PushClipRect({groupX + dotRoom, boxMin.y}, {groupX + dotRoom + textWidth, boxMax.y}, true);
+            drawShadowText(draw, ImGui::GetFont(), ImGui::GetFontSize(), {groupX + dotRoom, middle - ImGui::GetFontSize() * 0.5f},
+                           kNativeWhite, label.c_str(), 1.0f);
+            draw.PopClipRect();
+            const ImVec2 tip{groupX + dotRoom + textWidth + 9.0f, middle};
+            draw.AddTriangleFilled({tip.x - 4.0f, tip.y - 2.0f}, {tip.x + 4.0f, tip.y - 2.0f}, {tip.x, tip.y + 3.0f},
+                                   hovered ? kNativeWhite : IM_COL32(160, 200, 160, 255));
+        }
+        const float chipY = boxMin.y + (selectorHeight - chip) * 0.5f;
+        if (chipButton("##charL", {boxMin.x + 3.0f, chipY}, {chip, chip}, Glyph::left)) next = (picked + choices.size() - 1) % choices.size();
+        if (chipButton("##charR", {boxMax.x - 3.0f - chip, chipY}, {chip, chip}, Glyph::right)) next = (picked + 1) % choices.size();
+        ImGui::SetCursorScreenPos(boxMin);
+        ImGui::Dummy({boxWidth, selectorHeight});
+        // Opens upwards, over the preview, where there is room for the whole list.
+        ImGui::SetNextWindowPos({boxMin.x, boxMin.y - 3.0f}, ImGuiCond_Always, {0.0f, 1.0f});
+        ImGui::SetNextWindowSize({boxWidth, 0.0f}, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {6.0f, 6.0f});
+        const bool listOpen = ImGui::BeginPopup("##charList");
+        ImGui::PopStyleVar();
+        if (listOpen) {
+            charactersListPopup(choices, picked, next);
+            ImGui::EndPopup();
+        }
+        if (next != picked) {
+            chooseCharacter(choices[next]);
+            inspectSlot_ = -1;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+
+        // The extra pack: whether it has been downloaded, and a way to get or manage it.
+        charactersPackStatus(assets);
+        ImGui::BeginDisabled(view.lobby.inMatch);
+
+        // Name.
+        sectionRule();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kMutedGreen, "%s", tr(Text::Name));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        changed |= ImGui::InputText("##player_name", name_, sizeof(name_));
+
+        // Color.
         struct Preset { const char* name; net::Color rgb; };
         const std::array<Preset, 8> presets{{
             {tr(Text::RebelBlue), {70, 145, 242}}, {tr(Text::JediAmber), {246, 184, 82}},
@@ -2390,25 +2512,54 @@ private:
             {tr(Text::MacePurple), {181, 108, 225}}, {tr(Text::HothCyan), {79, 212, 226}},
             {tr(Text::PilotOrange), {240, 129, 59}}, {tr(Text::StormWhite), {239, 242, 247}}
         }};
-        const float swatch = std::clamp((ImGui::GetContentRegionAvail().x - 7 * ImGui::GetStyle().ItemSpacing.x) / 8,
-                                        13.0f, 30.0f);
+        // Nine equal squares across the panel: eight presets and, last, any color.
+        constexpr float spacing = 6.0f;
+        const float swatch = std::clamp((ImGui::GetContentRegionAvail().x - 8 * spacing) / 9, 12.0f, 30.0f);
+        const auto same = [](const ImVec4& a, const ImVec4& b) {
+            return std::abs(a.x - b.x) < 0.01f && std::abs(a.y - b.y) < 0.01f && std::abs(a.z - b.z) < 0.01f;
+        };
+        bool preset{};
+        auto& draw = *ImGui::GetWindowDrawList();
         for (std::size_t i = 0; i < presets.size(); ++i) {
-            if (i) ImGui::SameLine();
             ImGui::PushID(static_cast<int>(i));
-            if (ImGui::ColorButton("##swatch", color(presets[i].rgb), ImGuiColorEditFlags_NoTooltip, {swatch, 24})) {
-                tint_ = color(presets[i].rgb);
+            const auto swatchColor = color(presets[i].rgb);
+            if (ImGui::ColorButton("##swatch", swatchColor, ImGuiColorEditFlags_NoTooltip, {swatch, swatchHeight})) {
+                tint_ = swatchColor;
                 inspectSlot_ = -1;
                 changed = true;
             }
+            if (same(tint_, swatchColor)) {
+                preset = true;
+                draw.AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), kNativeWhite, 0.0f, 0, 2.0f);
+            }
             ImGui::SetItemTooltip("%s", presets[i].name);
             ImGui::PopID();
+            ImGui::SameLine(0.0f, spacing);
         }
-        ImGui::Dummy({0, 2});
-        if (ImGui::ColorEdit3(tr(Text::CustomColor), &tint_.x, ImGuiColorEditFlags_NoInputs)) {
-            inspectSlot_ = -1;
-            changed = true;
+        if (ImGui::ColorButton("##custom_color", tint_, ImGuiColorEditFlags_NoTooltip, {swatch, swatchHeight})) {
+            ImGui::OpenPopup("##custom_color_picker");
+        }
+        {
+            const auto min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+            if (!preset) draw.AddRect(min, max, kNativeWhite, 0.0f, 0, 2.0f);
+            // A plus sign over it says it opens a picker.
+            const ImVec2 c{(min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f};
+            const float r = std::min(swatch, swatchHeight) * 0.24f;
+            const ImU32 ink = (tint_.x * 0.3f + tint_.y * 0.59f + tint_.z * 0.11f) > 0.55f ? IM_COL32(0, 0, 0, 220) : kNativeWhite;
+            draw.AddLine({c.x - r, c.y}, {c.x + r, c.y}, ink, 2.0f);
+            draw.AddLine({c.x, c.y - r}, {c.x, c.y + r}, ink, 2.0f);
+        }
+        ImGui::SetItemTooltip("%s", tr(Text::CustomColor));
+        if (ImGui::BeginPopup("##custom_color_picker")) {
+            if (ImGui::ColorPicker3("##custom_color_edit", &tint_.x,
+                                    ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel)) {
+                inspectSlot_ = -1;
+                changed = true;
+            }
+            ImGui::EndPopup();
         }
         ImGui::EndDisabled();
+        moreCharactersPopup(assets);
         if (changed) profilePending_ = true;
         const auto now = net::monotonicMilliseconds();
         if (profilePending_ && now >= nextProfileAt_ && !view.lobby.inMatch && name_[0] && net::validUtf8(name_)) {
@@ -2447,6 +2598,50 @@ private:
         if (now < nextMapScan_) return;
         nextMapScan_ = now + 3000;
         maps_.refresh(); // only new or changed files are read again
+        characters_.refresh();
+        characterList_ = characters_.list();
+    }
+
+    // ---- characters: the game's own, then the WAX files the player installed ----
+    struct CharacterChoice {
+        std::string label;
+        std::uint8_t sprite{};     // the stock character (for a custom one: what others without the file see)
+        net::CharacterId id{};
+    };
+
+    const CharacterEntry* findCharacter(net::CharacterId id) const {
+        if (!id) return nullptr;
+        for (const auto& entry : characterList_) {
+            if (entry.id == id) return &entry;
+        }
+        return nullptr;
+    }
+
+    std::string characterLabel(const net::Identity& identity) const {
+        if (const auto* entry = findCharacter(identity.character)) return entry->name;
+        const std::string stock = tr(kCharacterLabels[identity.sprite % kCharacterLabels.size()]);
+        return identity.character ? formatText(Text::CustomCharacterMissing, stock.c_str()) : stock;
+    }
+
+    std::vector<CharacterChoice> characterChoices() const {
+        std::vector<CharacterChoice> choices;
+        for (std::size_t i = 0; i < kCharacterLabels.size(); ++i) {
+            choices.push_back({tr(kCharacterLabels[i]), static_cast<std::uint8_t>(i), 0});
+        }
+        for (const auto& entry : characterList_) choices.push_back({entry.name, config_.identity.sprite, entry.id});
+        return choices;
+    }
+
+    std::size_t currentCharacter(const std::vector<CharacterChoice>& choices) const {
+        for (std::size_t i = kCharacterLabels.size(); i < choices.size(); ++i) {
+            if (choices[i].id == config_.identity.character) return i;
+        }
+        return std::min<std::size_t>(config_.identity.sprite, kCharacterLabels.size() - 1);
+    }
+
+    void chooseCharacter(const CharacterChoice& choice) {
+        config_.identity.character = choice.id;
+        config_.identity.sprite = choice.sprite;
     }
 
     // The mission's name; custom campaigns add the title their JEDI.LVL gives each level.
@@ -2634,6 +2829,134 @@ private:
         ImGui::PopStyleVar(2);
     }
 
+    // A thin rule between groups of profile controls.
+    void sectionRule() {
+        const auto at = ImGui::GetCursorScreenPos();
+        ImGui::Dummy({0, 5});
+        ImGui::GetWindowDrawList()->AddLine({at.x, at.y + 2.0f}, {at.x + ImGui::GetContentRegionAvail().x, at.y + 2.0f},
+                                            IM_COL32(22, 122, 28, 140), 1.0f);
+    }
+
+    // The list behind the character name: the game's own first, then the downloaded pack.
+    void charactersListPopup(const std::vector<CharacterChoice>& choices, std::size_t picked, std::size_t& next) {
+        const std::size_t stock = kCharacterLabels.size();
+        if (choices.size() > stock + 1) {
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::InputTextWithHint("##charFilter", tr(Text::CharacterSearch), characterFilter_, sizeof(characterFilter_));
+        }
+        std::string needle = characterFilter_;
+        std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return std::tolower(c); });
+        const float rows = static_cast<float>(choices.size() + 2);
+        if (ImGui::BeginChild("##charScroll", {-FLT_MIN, std::min(248.0f, 24.0f * rows + 8.0f)})) {
+            const auto show = [&](std::size_t from, std::size_t to, const char* heading) {
+                bool headed{};
+                for (std::size_t i = from; i < to; ++i) {
+                    std::string haystack = choices[i].label;
+                    std::transform(haystack.begin(), haystack.end(), haystack.begin(), [](unsigned char c) { return std::tolower(c); });
+                    if (!needle.empty() && haystack.find(needle) == std::string::npos) continue;
+                    if (!std::exchange(headed, true)) ImGui::TextColored(kMutedGreen, "%s", heading);
+                    if (ImGui::Selectable(choices[i].label.c_str(), i == picked)) {
+                        next = i;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (i == picked && ImGui::IsWindowAppearing()) ImGui::SetScrollHereY();
+                }
+            };
+            show(0, stock, tr(Text::CharactersOriginal));
+            show(stock, choices.size(), formatText(Text::CharactersExtra, int(choices.size() - stock)).c_str());
+            if (choices.size() == stock) ImGui::TextDisabled("%s", tr(Text::CharactersPackMissing));
+        }
+        ImGui::EndChild();
+    }
+
+    // One line: is the extra pack here, and a button to get it (or to update it).
+    void charactersPackStatus(const GameAssets& assets) {
+        using State = net::CharacterDownloader::State;
+        const auto status = characterDownloader_.status();
+        const bool running = status.state == State::catalog || status.state == State::files;
+        const auto count = characterList_.size();
+        std::string text;
+        ImU32 dot;
+        if (running) {
+            text = status.state == State::files ? formatText(Text::CharactersPackLoading, int(status.checked), int(status.total))
+                                                : std::string(tr(Text::CharactersContacting));
+            dot = IM_COL32(255, 204, 71, 255);
+        } else if (count) {
+            text = formatText(Text::CharactersPackReady, int(count));
+            dot = IM_COL32(64, 240, 71, 255);
+        } else {
+            text = tr(Text::CharactersPackMissing);
+            dot = IM_COL32(240, 115, 64, 255);
+        }
+        const float buttonWidth = 76.0f;
+        const auto at = ImGui::GetCursorScreenPos();
+        const float rowWidth = ImGui::GetContentRegionAvail().x;
+        const float textRoom = rowWidth - buttonWidth - 20.0f;
+        ImGui::Dummy({std::max(1.0f, rowWidth - buttonWidth - 4.0f), 24});
+        // A narrow panel keeps only the number (or only the dot); the whole line is in the tooltip.
+        if (ImGui::CalcTextSize(text.c_str()).x > textRoom) {
+            ImGui::SetItemTooltip("%s", text.c_str());
+            text = running ? (status.state == State::files ? std::to_string(status.checked) + " / " + std::to_string(status.total)
+                                                          : std::string("..."))
+                 : count   ? std::to_string(count) : std::string();
+            if (ImGui::CalcTextSize(text.c_str()).x > textRoom) text.clear();
+        }
+        const float middle = at.y + 12.0f;
+        ImGui::GetWindowDrawList()->AddCircleFilled({at.x + 6.0f, middle}, 4.0f, dot);
+        ImGui::GetWindowDrawList()->PushClipRect({at.x + 16.0f, at.y}, {at.x + 16.0f + std::max(40.0f, textRoom), at.y + 24.0f}, true);
+        ImGui::GetWindowDrawList()->AddText({at.x + 16.0f, middle - ImGui::GetTextLineHeight() * 0.5f},
+                                            ImGui::GetColorU32(kMutedGreen), text.c_str());
+        ImGui::GetWindowDrawList()->PopClipRect();
+        ImGui::SetCursorScreenPos({at.x + rowWidth - buttonWidth, at.y});
+        if (nativeActionButton(count ? tr(Text::CharactersManage) : tr(Text::CharactersGet), assets, {buttonWidth, 24}, !count && !running) ||
+            std::exchange(openMoreCharacters_, false)) {
+            ImGui::OpenPopup("##more_characters");
+        }
+    }
+
+    // Fetching community sprites from DF-21 happens only here, when the player presses the button.
+    void moreCharactersPopup(const GameAssets& assets) {
+        const auto status = characterDownloader_.status();
+        if (status.added != shownAdded_) {
+            shownAdded_ = status.added;
+            characterList_ = characters_.list();
+        }
+        if (!beginPanelPopup("##more_characters", tr(Text::CharactersMore), tr(Text::CharacterFolderHint), assets, 760.0f, 640.0f)) return;
+        using State = net::CharacterDownloader::State;
+        const bool running = status.state == State::catalog || status.state == State::files;
+        ImGui::TextWrapped("%s", tr(Text::CharactersInfo));
+        ImGui::Spacing();
+        ImGui::Spacing();
+        if (status.state == State::catalog) {
+            ImGui::TextColored(kAmber, "%s", tr(Text::CharactersContacting));
+        } else if (status.state == State::files) {
+            ImGui::TextColored(kAmber, "%s", formatText(Text::CharactersProgress, int(status.checked), int(status.total), int(status.added)).c_str());
+            ImGui::ProgressBar(status.total ? float(status.checked) / float(status.total) : 0.0f, {-1, 14}, "");
+        } else if (status.state == State::done) {
+            ImGui::TextColored(kGreen, "%s", formatText(Text::CharactersDone, int(status.added)).c_str());
+        } else if (status.state == State::cancelled) {
+            ImGui::TextColored(kAmber, "%s", formatText(Text::CharactersCancelled, int(status.added)).c_str());
+        } else if (status.state == State::failed) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "%s", tr(status.error));
+        }
+        ImGui::Spacing();
+        ImGui::Spacing();
+        const float buttonWidth = 220.0f;
+        ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f);
+        if (running) {
+            if (nativeActionButton(tr(Text::CharactersStop), assets, {buttonWidth, 38}, false)) characterDownloader_.cancel();
+        } else if (nativeActionButton(tr(Text::CharactersDownload), assets, {buttonWidth, 38}, true)) {
+            characterDownloader_.start();
+        }
+        ImGui::Spacing();
+        ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f);
+        if (nativeActionButton(tr(Text::Close), assets, {buttonWidth, 38}, false) ||
+            (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+            ImGui::CloseCurrentPopup();
+        }
+        endPanelPopup();
+    }
+
     void missionListPopup(const net::SessionView& view, const GameAssets& assets, bool host) {
         char footer[64];
         std::snprintf(footer, sizeof footer, "%u / %u", unsigned(view.lobby.playlist.size()), unsigned(net::kMaxPlaylist));
@@ -2813,8 +3136,23 @@ private:
         const int count = static_cast<int>(std::count_if(view.lobby.slots.begin(), view.lobby.slots.end(),
             [](const net::Slot& slot) { return slot.occupied; }));
         const auto& ownSlot = view.lobby.slots[view.localId];
-        const float buttonsHeight = view.lobby.inMatch ? 90.0f : 68.0f;
         const auto avail = ImGui::GetContentRegionAvail();
+        // The bottom row: the host's ready count and "force start" on the left, then three buttons sharing what is
+        // left. Narrow windows shrink the buttons, and when they would get too small the host's status takes a line
+        // of its own.
+        const auto& style = ImGui::GetStyle();
+        const bool hostStatus = host && !view.lobby.inMatch;
+        const float statusWidth = !hostStatus ? 0.0f
+            : ImGui::CalcTextSize(formatText(Text::ReadyCount, count, count).c_str()).x + style.ItemSpacing.x +
+              ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(tr(Text::ForceStart)).x + 20.0f;
+        const float primaryWidth = view.lobby.inMatch ? 245.0f : host ? 236.0f : 214.0f;
+        const float buttonsNatural = primaryWidth + 2 * 188.0f;
+        float buttonScale = std::min(1.0f, (avail.x - statusWidth - 2 * style.ItemSpacing.x) / buttonsNatural);
+        const bool statusOwnLine = hostStatus && buttonScale < 0.62f;
+        if (statusOwnLine) buttonScale = std::min(1.0f, (avail.x - 2 * style.ItemSpacing.x) / buttonsNatural);
+        buttonScale = std::max(buttonScale, 0.3f);
+        const float buttonsHeight = (view.lobby.inMatch ? 90.0f : 68.0f) +
+                                    (statusOwnLine ? ImGui::GetFrameHeightWithSpacing() : 0.0f);
         const float gap = 14.0f;
         const float width = (avail.x - 2 * gap) / 3.0f;
         const float height = std::max(140.0f, avail.y - buttonsHeight);
@@ -2836,7 +3174,7 @@ private:
             ImGui::TextColored(kAmber, tr(Text::GameInProgress),
                                missionTitle(view.lobby.levelIndex, view.lobby.map).c_str());
             ImGui::BeginDisabled(missingMap(view.lobby).has_value());
-            if (nativeActionButton(view.matchJoined ? tr(Text::ResumeGame) : tr(Text::JoinMatch), assets, {245, 42}, true)) {
+            if (nativeActionButton(view.matchJoined ? tr(Text::ResumeGame) : tr(Text::JoinMatch), assets, {primaryWidth * buttonScale, 42}, true)) {
                 if (view.matchJoined) setScreen(OverlayScreen::None);
                 else session_.joinMatch();
             }
@@ -2851,25 +3189,25 @@ private:
             ImGui::BeginDisabled(ready == count);
             ImGui::Checkbox(tr(Text::ForceStart), &forceStart_);
             ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 20.0f);
+            if (!statusOwnLine) ImGui::SameLine(0.0f, 20.0f);
             ImGui::BeginDisabled(ready != count && !forceStart_);
-            if (nativeActionButton(tr(Text::StartGame), assets, {236, 42}, true)) session_.startMatch(forceStart_);
+            if (nativeActionButton(tr(Text::StartGame), assets, {primaryWidth * buttonScale, 42}, true)) session_.startMatch(forceStart_);
             ImGui::EndDisabled();
             ImGui::SameLine();
         } else {
             ImGui::BeginDisabled(!ownSlot.lobbyReady && missingMap(view.lobby).has_value());
-            if (nativeActionButton(ownSlot.lobbyReady ? tr(Text::Unready) : tr(Text::Ready), assets, {214, 42}, true)) {
+            if (nativeActionButton(ownSlot.lobbyReady ? tr(Text::Unready) : tr(Text::Ready), assets, {primaryWidth * buttonScale, 42}, true)) {
                 session_.setLobbyReady(!ownSlot.lobbyReady);
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
         }
-        if (nativeActionButton(host ? tr(Text::CloseLobby) : tr(Text::LeaveLobby), assets, {188, 42}, false)) {
+        if (nativeActionButton(host ? tr(Text::CloseLobby) : tr(Text::LeaveLobby), assets, {188 * buttonScale, 42}, false)) {
             session_.disconnect(host ? english(Text::HostClosedLobby) : english(Text::LeftSession));
             setScreen(host ? OverlayScreen::MultiplayerHub : OverlayScreen::ServerBrowser);
         }
         ImGui::SameLine();
-        if (nativeActionButton(tr(Text::RoomSettings), assets, {188, 42}, false)) openSettingsPopup_ = true;
+        if (nativeActionButton(tr(Text::RoomSettings), assets, {188 * buttonScale, 42}, false)) openSettingsPopup_ = true;
     }
 
     void drawBottomLegend(ImDrawList& draw, ImVec2 vpPos, ImVec2 vpSize, float scale, const GameAssets& assets,
@@ -3498,6 +3836,12 @@ private:
     std::atomic<int> sdlWantRelative_{0}, sdlWantGrab_{0}, sdlWantCursor_{1};
     bool sdlLastVisible_{false};
     MapLibrary& maps_;
+    CharacterLibrary& characters_;
+    net::CharacterDownloader characterDownloader_{characters_};
+    bool openMoreCharacters_{}, openCharacterList_{};
+    std::size_t shownAdded_{};
+    char characterFilter_[48]{};
+    std::vector<CharacterEntry> characterList_; // the installed extra characters, refreshed with the maps
     net::MapDownloader downloader_;
     std::uint64_t nextMapScan_{};
     net::CoopSession& session_;
@@ -3540,6 +3884,7 @@ private:
     std::uint64_t nextProfileAt_{};
     std::uint64_t uiEpoch_{};
     unsigned previewDirection_{}, previewPose_{};
+    float previewDrag_{};
     double previewStarted_{};
     char chatInput_[net::kMaxChat + 1]{};
     std::thread companionThread_;
@@ -3563,8 +3908,8 @@ private:
 };
 
 Overlay::Overlay(net::CoopSession& session, game::CoopManager& manager, const game::IEngineBridge& engine,
-                 MapLibrary& maps, std::filesystem::path configPath)
-    : impl_(std::make_unique<Impl>(session, manager, engine, maps, std::move(configPath))) {}
+                 MapLibrary& maps, CharacterLibrary& characters, std::filesystem::path configPath)
+    : impl_(std::make_unique<Impl>(session, manager, engine, maps, characters, std::move(configPath))) {}
 
 Overlay::~Overlay() = default;
 bool Overlay::install() { return impl_->install(); }

@@ -5,10 +5,13 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <filesystem>
 #include <map>
+#include <span>
 #include <string_view>
 
+namespace df { struct CharacterEntry; }
 struct ImFont;
 struct ImDrawList;
 struct ImVec2;
@@ -60,6 +63,8 @@ class GameAssets {
 public:
     void load(const std::filesystem::path& directory, ID3D11Device* device);
     const CharacterFrame* character(unsigned sprite, unsigned pose, unsigned direction, double seconds) const;
+    // A character the player installed (decoded the first time it is asked for).
+    const CharacterFrame* character(const CharacterEntry& entry, unsigned pose, unsigned direction, double seconds);
     void drawCharacter(ImDrawList& draw, const CharacterFrame& frame, ImVec2 min, ImVec2 max,
                        std::uint32_t tint);
 
@@ -85,9 +90,16 @@ private:
         std::vector<CharacterFrame> frames;
         unsigned fps{1};
     };
+    using SpriteSet = std::array<std::array<Animation, 8>, 3>; // pose (idle, walk, fire), viewing angle
     void loadCharacterSprites(const std::filesystem::path& directory, ID3D11Device* device);
+    bool buildSprite(SpriteSet& set, const std::vector<std::uint8_t>& wax, const std::vector<std::uint8_t>& wxx);
+    static const CharacterFrame* pick(const SpriteSet& set, unsigned pose, unsigned direction, double seconds);
 
-    std::array<std::array<std::array<Animation, 8>, 3>, net::kSprites.size()> sprites_;
+    std::array<SpriteSet, net::kSprites.size()> sprites_;
+    std::map<net::CharacterId, SpriteSet> custom_;
+    std::vector<std::uint8_t> palette_;
+    bool classicAvailable_{};
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> pointSampler_;
 };

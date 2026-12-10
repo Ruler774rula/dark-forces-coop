@@ -144,6 +144,9 @@ public:
     // Mounts a custom mission archive (empty id restores the campaign). Only works from
     // the main menu; returns true once localPlayer().mapId matches.
     virtual bool selectMap(const std::string& /*id*/, const std::filesystem::path& /*gob*/) { return false; }
+    // Where a custom character's WAX file lives on this machine, if it has it. Called on the game thread.
+    using CharacterResolver = std::function<std::optional<std::filesystem::path>(net::CharacterId)>;
+    virtual void setCharacterResolver(CharacterResolver) {}
     virtual AutomapSnapshot automapState() const { return {}; }
     virtual void setAutomapForTest(bool /*open*/, std::int32_t /*zoom*/ = 0) {}
     virtual void completeMissionForTest() {}

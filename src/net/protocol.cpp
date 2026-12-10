@@ -61,6 +61,7 @@ public:
         string(v.name, kMaxName);
         value(v.sprite);
         value(v.color);
+        value(v.character);
         ok &= !v.name.empty() && v.sprite < kSprites.size();
     }
     void value(Rules& v) {

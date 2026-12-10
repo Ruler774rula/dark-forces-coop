@@ -1,5 +1,7 @@
 #include "common/config.h"
 
+#include "common/character_library.h"
+
 #include <windows.h>
 
 #include <charconv>
@@ -44,6 +46,9 @@ Config Config::load(const std::filesystem::path& path) {
     readString("name", config.identity.name, net::kMaxName);
     readString("lastIp", config.lastIp, 253);
     readInt("sprite", config.identity.sprite, 0, static_cast<unsigned>(net::kSprites.size() - 1));
+    if (const auto entry = values.find("character"); entry != values.end()) {
+        if (const auto id = parseCharacterId(entry->second)) config.identity.character = *id;
+    }
     readInt("red", config.identity.color[0], 0, 255);
     readInt("green", config.identity.color[1], 0, 255);
     readInt("blue", config.identity.color[2], 0, 255);
@@ -66,6 +71,7 @@ bool Config::save(const std::filesystem::path& path) const {
     std::ofstream out(temp, std::ios::trunc);
     out << "[Coop]\nname=" << identity.name
         << "\nsprite=" << unsigned(identity.sprite)
+        << "\ncharacter=" << (identity.character ? characterIdText(identity.character) : std::string{})
         << "\nred=" << unsigned(identity.color[0]) << "\ngreen=" << unsigned(identity.color[1])
         << "\nblue=" << unsigned(identity.color[2]) << "\nlastIp=" << lastIp << "\nport=" << port
         << "\nmaxPlayers=" << unsigned(rules.maxPlayers) << "\nfriendlyFire=" << rules.friendlyFire

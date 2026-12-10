@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dark_forces_coop VERSION 0.3.2 LANGUAGES C CXX)
+project(dark_forces_coop VERSION 0.4.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_SYSTEM_PROCESSOR MATCHES "ARM|arm|aarch")
     message(FATAL_ERROR "dark-forces-coop requires Windows x64")
@@ -53,11 +53,13 @@ function(df_binary target)
 endfunction()
 
 add_library(df_coop_core STATIC
+    src/common/character_library.cpp
     src/common/config.cpp
     src/common/localization.cpp
     src/common/logger.cpp
     src/common/map_library.cpp
     src/common/pattern_scanner.cpp
+    src/net/character_download.cpp
     src/net/map_transfer.cpp
     src/net/protocol.cpp
     src/net/session.cpp
@@ -69,7 +71,7 @@ target_include_directories(df_coop_core PUBLIC "${PROJECT_SOURCE_DIR}/src")
 math(EXPR DF_VERSION_CODE
     "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
 target_compile_definitions(df_coop_core PUBLIC DF_VERSION_CODE=${DF_VERSION_CODE})
-target_link_libraries(df_coop_core PUBLIC ws2_32)
+target_link_libraries(df_coop_core PUBLIC ws2_32 winhttp)
 df_target(df_coop_core)
 
 include(cmake/DxgiThunks.cmake)

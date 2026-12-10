@@ -1,5 +1,6 @@
 #include "ui/game_assets.h"
 
+#include "common/character_library.h"
 #include "common/logger.h"
 
 #if __has_include("sdk/wxx_decoder.h")
@@ -525,86 +526,21 @@ void GameAssets::load(const std::filesystem::path& directory, ID3D11Device* devi
 void GameAssets::loadCharacterSprites(const std::filesystem::path& directory, ID3D11Device* device) {
     Gob source(directory / L"sprites.gob");
     Gob levels(directory / L"dark.gob");
-    const auto palette = levels.get("SECBASE.PAL");
-    const bool classicAvailable = palette.size() == 768 && *std::max_element(palette.begin(), palette.end()) <= 63;
+    palette_ = levels.get("SECBASE.PAL");
+    classicAvailable_ = palette_.size() == 768 && *std::max_element(palette_.begin(), palette_.end()) <= 63;
+    device_ = device;
 #ifdef DF_HAS_WXX_DECODER
     Gob enhanced(directory / L"enhanced.gob");
 #endif
-    constexpr std::array<unsigned, 3> actions{5, 0, 1};
     unsigned classicLoaded{}, hdLoaded{};
     for (unsigned sprite = 0; sprite < net::kSprites.size(); ++sprite) {
         const auto wax = source.get(net::kSprites[sprite]);
-        if (little(wax, 0) != 0x11000 || !fits(wax, 32, 32 * 4)) continue;
-        struct CellTexture { GameTexture texture; bool classic{true}; };
-        std::map<std::size_t, CellTexture> cells;
+        Bytes wxx;
 #ifdef DF_HAS_WXX_DECODER
         const std::string_view spriteName = net::kSprites[sprite];
-        const auto wxx = enhanced.get(std::string(spriteName.substr(0, spriteName.size() - 3)) + "WXX");
-        const auto cellOrder = wxx.empty() ? std::vector<std::size_t>{} : sdk::wxx_detail::cellOrder(wax);
+        wxx = enhanced.get(std::string(spriteName.substr(0, spriteName.size() - 3)) + "WXX");
 #endif
-        bool hd{};
-        int left{}, top{}, right{}, bottom{};
-        for (unsigned pose = 0; pose < actions.size(); ++pose) {
-            auto action = little(wax, 32 + actions[pose] * 4);
-            if (!action) action = little(wax, 32);
-            if (!action || !fits(wax, action, 156)) continue;
-            const auto fps = std::clamp(little(wax, action + 8), 1u, 24u);
-            for (unsigned direction = 0; direction < 8; ++direction) {
-                const auto angle = direction * 4;
-                const auto sequence = little(wax, action + 28 + angle * 4);
-                if (!sequence || !fits(wax, sequence, 144)) continue;
-                auto& animation = sprites_[sprite][pose][direction];
-                animation.fps = fps;
-                for (unsigned i = 0; i < 32; ++i) {
-                    const auto frame = little(wax, sequence + 16 + i * 4);
-                    if (!frame || !fits(wax, frame, 32)) break;
-                    const auto cell = little(wax, frame + 12);
-                    const int x = std::bit_cast<std::int32_t>(little(wax, frame));
-                    const int y = std::bit_cast<std::int32_t>(little(wax, frame + 4));
-                    if (x < -1024 || x > 1024 || y < -1024 || y > 1024) continue;
-                    auto [entry, fresh] = cells.try_emplace(cell);
-                    auto& image = entry->second;
-                    if (fresh) {
-#ifdef DF_HAS_WXX_DECODER
-                        const auto found = std::find(cellOrder.begin(), cellOrder.end(), cell);
-                        if (found != cellOrder.end()) {
-                            const auto index = static_cast<std::size_t>(found - cellOrder.begin());
-                            const auto decoded = sdk::wxx_detail::decodeHdCell(wxx, wax, cell, index);
-                            if (!decoded.rgba.empty()) {
-                                image.texture = makeTexture(device, decoded.rgba.data(), decoded.width, decoded.height);
-                                image.classic = !image.texture.view;
-                            }
-                        }
-#endif
-                        if (!image.texture.view && classicAvailable) image.texture = waxCell(device, wax, cell, palette);
-                    }
-                    if (!image.texture.view) continue;
-                    const int factor = image.classic ? 1 : 2;
-                    left = std::min(left, x);
-                    top = std::min(top, y);
-                    right = std::max(right, x + image.texture.width / factor);
-                    bottom = std::max(bottom, y + image.texture.height / factor);
-                    hd |= !image.classic;
-                    CharacterFrame output;
-                    output.texture = image.texture;
-                    output.offsetX = x;
-                    output.offsetY = y;
-                    output.flipped = little(wax, frame + 8) != 0;
-                    output.pointSampled = image.classic;
-                    animation.frames.push_back(std::move(output));
-                }
-            }
-        }
-        for (auto& pose : sprites_[sprite]) {
-            for (auto& direction : pose) {
-                for (auto& frame : direction.frames) {
-                    frame.canvasLeft = left;
-                    frame.canvasTop = top;
-                    frame.canvasRight = right;
-                    frame.canvasBottom = bottom;
-                }
-            }
-        }
+        const auto hd = buildSprite(sprites_[sprite], wax, wxx);
         if (character(sprite, 0, 0, 0)) {
             if (hd) ++hdLoaded;
             else ++classicLoaded;
@@ -614,9 +550,88 @@ void GameAssets::loadCharacterSprites(const std::filesystem::path& directory, ID
         " HD, " + std::to_string(classicLoaded) + " classic");
 }
 
-const CharacterFrame* GameAssets::character(unsigned sprite, unsigned pose, unsigned direction, double seconds) const {
-    if (sprite >= sprites_.size() || pose >= 3 || direction >= 8) return nullptr;
-    const auto& animations = sprites_[sprite][pose];
+// Decodes every viewing angle of the idle, walking and firing sequences. Returns whether it used HD art.
+bool GameAssets::buildSprite(SpriteSet& set, const Bytes& wax, const Bytes& wxx) {
+    constexpr std::array<unsigned, 3> actions{5, 0, 1};
+    if (little(wax, 0) != 0x11000 || !fits(wax, 32, 32 * 4)) return false;
+    ID3D11Device* device = device_.Get();
+    struct CellTexture { GameTexture texture; bool classic{true}; };
+    std::map<std::size_t, CellTexture> cells;
+#ifdef DF_HAS_WXX_DECODER
+    const auto cellOrder = wxx.empty() ? std::vector<std::size_t>{} : sdk::wxx_detail::cellOrder(wax);
+#else
+    (void)wxx;
+#endif
+    const Data palette = palette_;
+    bool hd{};
+    int left{}, top{}, right{}, bottom{};
+    for (unsigned pose = 0; pose < actions.size(); ++pose) {
+        auto action = little(wax, 32 + actions[pose] * 4);
+        if (!action) action = little(wax, 32);
+        if (!action || !fits(wax, action, 156)) continue;
+        const auto fps = std::clamp(little(wax, action + 8), 1u, 24u);
+        for (unsigned direction = 0; direction < 8; ++direction) {
+            const auto angle = direction * 4;
+            const auto sequence = little(wax, action + 28 + angle * 4);
+            if (!sequence || !fits(wax, sequence, 144)) continue;
+            auto& animation = set[pose][direction];
+            animation.fps = fps;
+            for (unsigned i = 0; i < 32; ++i) {
+                const auto frame = little(wax, sequence + 16 + i * 4);
+                if (!frame || !fits(wax, frame, 32)) break;
+                const auto cell = little(wax, frame + 12);
+                const int x = std::bit_cast<std::int32_t>(little(wax, frame));
+                const int y = std::bit_cast<std::int32_t>(little(wax, frame + 4));
+                if (x < -1024 || x > 1024 || y < -1024 || y > 1024) continue;
+                auto [entry, fresh] = cells.try_emplace(cell);
+                auto& image = entry->second;
+                if (fresh) {
+#ifdef DF_HAS_WXX_DECODER
+                    const auto found = std::find(cellOrder.begin(), cellOrder.end(), cell);
+                    if (found != cellOrder.end()) {
+                        const auto index = static_cast<std::size_t>(found - cellOrder.begin());
+                        const auto decoded = sdk::wxx_detail::decodeHdCell(wxx, wax, cell, index);
+                        if (!decoded.rgba.empty()) {
+                            image.texture = makeTexture(device, decoded.rgba.data(), decoded.width, decoded.height);
+                            image.classic = !image.texture.view;
+                        }
+                    }
+#endif
+                    if (!image.texture.view && classicAvailable_) image.texture = waxCell(device, wax, cell, palette);
+                }
+                if (!image.texture.view) continue;
+                const int factor = image.classic ? 1 : 2;
+                left = std::min(left, x);
+                top = std::min(top, y);
+                right = std::max(right, x + image.texture.width / factor);
+                bottom = std::max(bottom, y + image.texture.height / factor);
+                hd |= !image.classic;
+                CharacterFrame output;
+                output.texture = image.texture;
+                output.offsetX = x;
+                output.offsetY = y;
+                output.flipped = little(wax, frame + 8) != 0;
+                output.pointSampled = image.classic;
+                animation.frames.push_back(std::move(output));
+            }
+        }
+    }
+    for (auto& pose : set) {
+        for (auto& direction : pose) {
+            for (auto& frame : direction.frames) {
+                frame.canvasLeft = left;
+                frame.canvasTop = top;
+                frame.canvasRight = right;
+                frame.canvasBottom = bottom;
+            }
+        }
+    }
+    return hd;
+}
+
+const CharacterFrame* GameAssets::pick(const SpriteSet& set, unsigned pose, unsigned direction, double seconds) {
+    if (pose >= 3 || direction >= 8) return nullptr;
+    const auto& animations = set[pose];
     for (unsigned angle = 0; angle < 8; ++angle) {
         const auto& animation = animations[(direction + angle) % 8];
         if (!animation.frames.empty()) {
@@ -624,7 +639,23 @@ const CharacterFrame* GameAssets::character(unsigned sprite, unsigned pose, unsi
             return &animation.frames[frame % animation.frames.size()];
         }
     }
-    return pose == 0 ? nullptr : character(sprite, 0, direction, seconds);
+    return pose == 0 ? nullptr : pick(set, 0, direction, seconds);
+}
+
+const CharacterFrame* GameAssets::character(unsigned sprite, unsigned pose, unsigned direction, double seconds) const {
+    return sprite < sprites_.size() ? pick(sprites_[sprite], pose, direction, seconds) : nullptr;
+}
+
+const CharacterFrame* GameAssets::character(const CharacterEntry& entry, unsigned pose, unsigned direction,
+                                            double seconds) {
+    auto [found, fresh] = custom_.try_emplace(entry.id);
+    if (fresh && device_) {
+        // A file the player added: classic art only, decoded once the first time it is shown.
+        std::ifstream file(entry.path, std::ios::binary);
+        const Bytes wax((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (!wax.empty()) buildSprite(found->second, wax, {});
+    }
+    return pick(found->second, pose, direction, seconds);
 }
 
 void GameAssets::drawCharacter(ImDrawList& draw, const CharacterFrame& frame, ImVec2 min, ImVec2 max,

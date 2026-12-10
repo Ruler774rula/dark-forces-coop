@@ -4,7 +4,8 @@ set(DF_COOP_TESTS
     test_interpolation
     test_coop_manager
     test_sdk_and_scanner
-    test_maps)
+    test_maps
+    test_characters)
 
 foreach(test_target ${DF_COOP_TESTS})
     add_executable(${test_target} ${test_target}.cpp)

@@ -12,6 +12,7 @@
 //              is decided by the host, which sees it land on the remote player proxy.
 #include "game/engine_interface.h"
 
+#include "common/character_library.h"
 #include "common/localization.h"
 #include "common/logger.h"
 #include "common/pattern_scanner.h"
@@ -202,6 +203,11 @@ struct Enemy {
     std::int32_t lastSector{-1};
     bool killed{};
 };
+struct CustomSprite {
+    net::CharacterId id{};
+    std::filesystem::path path;
+    bool failed{}; // not loadable in this level
+};
 struct Remote {
     SecObject* obj{};
     std::uint8_t playerId{}, sprite{};
@@ -299,6 +305,7 @@ struct WaxTint {
     net::Color color;
     std::array<std::uint8_t, 256> indices;
     std::uint64_t paletteHash;
+    net::CharacterId character{}; // the player's own WAX: file names say nothing about its content
 };
 thread_local const WaxTint* activeWaxTint{};
 
@@ -534,6 +541,8 @@ public:
     std::vector<HookStatus> hookStatus() const override { return status_; }
 
     // ---- main menu ---------------------------------------------------------
+    void setCharacterResolver(CharacterResolver resolver) override { characterResolver_ = std::move(resolver); }
+
     void setOpenMultiplayerCallback(std::function<void()> callback) override {
         std::scoped_lock lock(callbackMutex_);
         openMultiplayer_ = std::move(callback);
@@ -793,7 +802,7 @@ public:
     // ---- remote players ----------------------------------------------------
     EntityHandle spawnRemote(const RemotePlayerVisual& visual) override {
         if (!canCallEngine()) return 0;
-        const auto sprite = pickWax(visual.identity.sprite);
+        const auto sprite = pickWax(visual.identity);
         if (sprite < 0) return 0;
         const auto& state = visual.player;
         RSector* sector = findSector(toFx(state.pos), state.sectorId);
@@ -843,8 +852,9 @@ public:
         const bool alive = (state.flags & net::Alive) != 0;
         if (alive && state.health < remote.health) remote.painUntil = now + 48;
         remote.health = state.health;
-        if (remote.identity.color != visual.identity.color || remote.identity.sprite != visual.identity.sprite) {
-            if (const auto sprite = pickWax(visual.identity.sprite); sprite >= 0) {
+        if (remote.identity.color != visual.identity.color || remote.identity.sprite != visual.identity.sprite ||
+            remote.identity.character != visual.identity.character) {
+            if (const auto sprite = pickWax(visual.identity); sprite >= 0) {
                 obj->asset = playerWax(sprite, visual.identity.color);
                 remote.sprite = static_cast<std::uint8_t>(sprite);
             }
@@ -1773,12 +1783,59 @@ private:
         return best;
     }
 
-    int pickWax(std::uint8_t wanted) const {
-        if (wanted < waxes_.size() && waxes_[wanted]) return wanted;
-        for (std::size_t i = 0; i < waxes_.size(); ++i) {
+    // The sprite slot to show a player with: their own WAX when this machine has the very same
+    // file, otherwise the stock character they stand in with.
+    int pickWax(const net::Identity& identity) {
+        if (identity.character) {
+            if (const int custom = customWax(identity.character); custom >= 0) return custom;
+        }
+        const std::size_t wanted = identity.sprite;
+        if (wanted < net::kSprites.size() && waxes_[wanted]) return static_cast<int>(wanted);
+        for (std::size_t i = 0; i < net::kSprites.size(); ++i) {
             if (waxes_[i]) return static_cast<int>(i);
         }
         return -1;
+    }
+
+    // Slots after the stock sprites belong to characters the player installed.
+    static constexpr int kStockSprites = static_cast<int>(net::kSprites.size());
+
+    // Points the engine's loader buffer at the slot's WAX file.
+    bool selectWaxFile(int slot) {
+        if (slot < kStockSprites) return (f_.fileResolve(net::kSprites[slot], "spr\\", g_.filePath) & 0xFF) != 0;
+        std::string path;
+        try {
+            path = customs_[static_cast<std::size_t>(slot - kStockSprites)].path.string();
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (path.empty() || path.size() > 250) return false;
+        std::memcpy(g_.filePath, path.c_str(), path.size() + 1);
+        return true;
+    }
+
+    int customWax(net::CharacterId id) {
+        const auto known = std::find_if(customs_.begin(), customs_.end(), [id](const CustomSprite& c) { return c.id == id; });
+        const std::size_t index = static_cast<std::size_t>(known - customs_.begin());
+        if (known == customs_.end()) {
+            if (!characterResolver_ || customs_.size() >= 16) return -1;
+            const auto path = characterResolver_(id);
+            if (!path) return -1;
+            customs_.push_back({id, *path, false});
+            waxes_.resize(kStockSprites + customs_.size(), nullptr);
+        }
+        const int slot = kStockSprites + static_cast<int>(index);
+        if (waxes_[static_cast<std::size_t>(slot)]) return slot;
+        auto& custom = customs_[index];
+        if (custom.failed) return -1;
+        const std::string previousPath(g_.filePath);
+        if (selectWaxFile(slot)) waxes_[static_cast<std::size_t>(slot)] = f_.waxLoad();
+        std::memcpy(g_.filePath, previousPath.c_str(), previousPath.size() + 1);
+        custom.failed = !waxes_[static_cast<std::size_t>(slot)];
+        Logger::instance().write(custom.failed ? LogLevel::warning : LogLevel::info,
+            std::string(custom.failed ? "Custom character not loaded: " : "Custom character loaded: ") +
+            characterIdText(id));
+        return custom.failed ? -1 : slot;
     }
 
     const sdk::DamageModule* damageModule(const sdk::ActorDispatch* actor) const {
@@ -1899,7 +1956,9 @@ private:
     // ---- level lifetime ----------------------------------------------------
     sdk::Wax* playerWax(int spriteIndex, net::Color color) {
         auto* stock = waxes_[spriteIndex];
-        if (!spriteTintReady_ || color == kUntinted) return stock;
+        const bool custom = spriteIndex >= kStockSprites;
+        // A custom WAX always gets its own cache keys, tinted or not.
+        if (!spriteTintReady_ || (color == kUntinted && !custom)) return stock;
 
         const auto [entry, added] = tintedWaxes_.try_emplace({spriteIndex, color}, stock);
         if (!added) return entry->second;
@@ -1908,9 +1967,10 @@ private:
         const SpritePalette palette(g_.levelPalette, 256 * 3);
         std::uint64_t paletteHash = 14695981039346656037ull;
         for (const auto byte : palette) paletteHash = (paletteHash ^ byte) * 1099511628211ull;
-        const WaxTint tint{color, spritePaletteRemap(palette, color), paletteHash};
+        const WaxTint tint{color, spritePaletteRemap(palette, color), paletteHash,
+                           custom ? customs_[static_cast<std::size_t>(spriteIndex - kStockSprites)].id : 0};
         const std::string previousPath(g_.filePath);
-        if (f_.fileResolve(net::kSprites[spriteIndex], "spr\\", g_.filePath) & 0xFF) {
+        if (selectWaxFile(spriteIndex)) {
             activeWaxTint = &tint;
             auto* wax = f_.waxLoad();
             activeWaxTint = nullptr;
@@ -1922,7 +1982,8 @@ private:
 
     void clearLevel() {
         tablesBuilt_ = false;
-        waxes_.fill(nullptr);
+        customs_.clear();
+        waxes_.assign(kStockSprites, nullptr);
         tintedWaxes_.clear();
         enemies_.clear();
         enemyByObject_.clear();
@@ -1950,7 +2011,7 @@ private:
         if (!*g_.sectors || *g_.sectorCount <= 0) return;
         if (loadSprites) {
             for (std::size_t i = 0; i < net::kSprites.size(); ++i) {
-                if (f_.fileResolve(net::kSprites[i], "spr\\", g_.filePath) & 0xFF) waxes_[i] = f_.waxLoad();
+                if (selectWaxFile(static_cast<int>(i))) waxes_[i] = f_.waxLoad();
                 if (!waxes_[i]) Logger::instance().write(LogLevel::warning, std::string("Sprite not loaded: ") + net::kSprites[i]);
             }
         }
@@ -2206,9 +2267,10 @@ private:
         if (!activeWaxTint) return b.f_.registerWaxCell(key, path, wax, cell);
         const auto& tint = *activeWaxTint;
         char variantKey[1100];
-        std::snprintf(variantKey, sizeof variantKey, "dfcoop_%02X%02X%02X_%016llX_%s",
+        std::snprintf(variantKey, sizeof variantKey, "dfcoop_%02X%02X%02X_%016llX_%016llX_%s",
                       unsigned(tint.color[0]), unsigned(tint.color[1]), unsigned(tint.color[2]),
-                      static_cast<unsigned long long>(tint.paletteHash), key);
+                      static_cast<unsigned long long>(tint.paletteHash),
+                      static_cast<unsigned long long>(tint.character), key);
         b.f_.registerWaxCell(variantKey, path, wax, cell);
     }
 
@@ -2672,7 +2734,10 @@ private:
 
     // per level
     bool tablesBuilt_{}, generatorsParked_{};
-    std::array<sdk::Wax*, net::kSprites.size()> waxes_{};
+    // Stock sprites first, then one slot for every custom character met this session.
+    std::vector<sdk::Wax*> waxes_ = std::vector<sdk::Wax*>(net::kSprites.size(), nullptr);
+    std::vector<CustomSprite> customs_;
+    CharacterResolver characterResolver_;
     std::map<std::pair<int, net::Color>, sdk::Wax*> tintedWaxes_;
     std::vector<Enemy> enemies_;
     std::unordered_map<const SecObject*, std::uint32_t> enemyByObject_;

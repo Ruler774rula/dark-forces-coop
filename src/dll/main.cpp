@@ -1,6 +1,8 @@
+#include "common/character_library.h"
 #include "common/logger.h"
 #include "common/map_library.h"
 #include "game/coop_manager.h"
+#include "net/character_download.h"
 #include "net/map_transfer.h"
 #include "ui/overlay.h"
 
@@ -38,10 +40,18 @@ void bindMultiplayer(Bridge& engine, df::ui::Overlay& overlay) {
 
 struct Runtime {
     explicit Runtime(const std::filesystem::path& directory)
-        : maps(directory), bridge(df::game::makeEngineBridge(&gameFrame, this)), manager(session, *bridge),
-          overlay(session, manager, *bridge, maps, directory / L"df_coop.ini") {
+        : maps(directory), characters(directory), bridge(df::game::makeEngineBridge(&gameFrame, this)),
+          manager(session, *bridge),
+          overlay(session, manager, *bridge, maps, characters, directory / L"df_coop.ini") {
         maps.refresh();
+        // Files an earlier version downloaded that the pack no longer keeps.
+        df::net::prunePack(characters.directory() / "df21");
+        characters.refresh();
         manager.setMapResolver([this](const df::net::MapRef& map) { return maps.find(map); });
+        bridge->setCharacterResolver([this](df::net::CharacterId id) -> std::optional<std::filesystem::path> {
+            if (const auto entry = characters.find(id)) return entry->path;
+            return std::nullopt;
+        });
     }
 
     static void gameFrame(void* context) {
@@ -60,6 +70,7 @@ struct Runtime {
     }
 
     df::MapLibrary maps;
+    df::CharacterLibrary characters;
     df::net::CoopSession session;
     df::net::MapServer mapServer{session, maps};
     std::unique_ptr<df::game::IEngineBridge> bridge;

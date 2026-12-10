@@ -8,6 +8,7 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
 
 ![LAN multiplayer in the main menu](docs/screenshots/19_multiplayer_main_menu.png)
 ![Co-op lobby with two players and a custom map ready to launch](docs/screenshots/20_custom_map_lobby.png)
+![Character selector and optional extra character pack in the lobby](docs/screenshots/31_character_selector.png)
 
 ### Co-op in a mission
 
@@ -19,7 +20,7 @@ Play the 14 campaign missions in LAN co-op with 2–8 players on the Steam Windo
 ## Features
 
 - Host a LAN lobby or join through automatic discovery or direct IPv4. You can also join a match in progress.
-- Choose one of four armed characters, preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys and campaign cutscenes.
+- Choose one of four armed characters (or one of your own, see [Extra characters](#extra-characters)), preview its animated sprites and set a color other players can see on your sprite and automap marker. The host can select the mission, difficulty and lobby rules, including friendly fire, Doom-style respawns, weapons stay and shared keys and campaign cutscenes.
 - Play the full campaign, the Vault's Avenger prototype or a custom GOB map. The lobby starts the mission for everyone and can transfer a missing map from the host.
 - Share objectives, keys and world events such as doors and elevators. The mod synchronizes enemies, projectiles and explosions. Teammates appear on the TAB and PDA automaps.
 - Chat in the lobby or press **T** or **Y** in a mission. Press **Enter** to send and **Esc** to cancel. Press **F9** or **Insert** for the quick menu.
@@ -50,6 +51,20 @@ This mod targets the Steam Windows x64 build documented in the [engine map](docs
 
 A GOB with several levels is a custom campaign: pick the level to start from and the team plays on to its last one. The levels come from the GOB's `JEDI.LVL`, or from the campaign missions it replaces. A single-level map returns the team to the lobby on completion. In the mission list you can add a whole custom campaign at once; a list holds up to 32 missions from up to eight custom maps, and guests download every map they are missing. Custom maps and the Avenger play without cutscenes. Downloads use TCP on the same port number as the game, default **27015**. The mod checks the downloaded file by SHA-256, accepts maps up to 64 MiB, and saves each download without replacing an existing map.
 
+## Extra characters
+
+The mod can show community sprites (WAX files made for Dark Forces, such as DF-21's collection) as player characters. None of them ship with the mod; each player gets their own.
+
+1. In the lobby, press **Download** (or **Manage**) under the character selector, and then **Download from DF-21**. Only when you ask, the mod downloads from df-21.net the 124 files that make good players (about 10 MB, half a minute) into `df_characters/df21/` inside the game folder, checking that each is exactly the file that was reviewed. Running it again only fetches the ones you are missing. Only the file requests leave your computer.
+2. Or copy any `.wax` files yourself into `df_characters/` (sub folders are fine).
+3. Pick the character with the arrows or by clicking its name, which opens a list with a search box.
+
+A WAX works as a character when it animates like the game's own four: walking, standing, firing, hurt and dying sequences for all 32 viewing angles, legs that move in every direction, a different picture from behind, a firing pose of its own, a death that ends on the floor and a human size. Files you copy yourself only need to pass those checks.
+
+The DF-21 pack goes further: of the files that pass, it has only armed soldiers, officers, pilots, mercenaries and bounty hunters, chosen by reviewing pictures of every pose (no Jedi or Sith, droids, creatures, robed figures, unarmed civilians or jokes). The mod knows them by content and address, requests nothing else, and removes from `df_characters/df21/` any file an earlier version downloaded that is not on that list.
+
+Players are matched by the content of the file, not its name. You see a teammate's custom character only if you have the very same file; otherwise you see the stock character they stand in with, shown in the player list as "Name (custom)". Nothing is transferred between players. The sprites belong to their authors: check the terms of the collection you use before redistributing them.
+
 ## Build and test
 
 Use Windows x64 with CMake 3.25+, Ninja and a C++20 compiler such as MinGW-w64 or MSVC 2022.
@@ -77,8 +92,9 @@ Use the included bot to fill a local lobby or serve a custom map for transfer te
 
 ## Source layout
 
+- `src/common/` contains config, logging, localization, map and character libraries, and pattern scanning.
 - `src/game/` and `src/sdk/` contain the engine bridge, co-op simulation, interpolation and native layouts.
-- `src/net/` contains the wire protocol, UDP sessions and LAN discovery, plus TCP map downloads.
+- `src/net/` contains the wire protocol, UDP sessions and LAN discovery, plus TCP map and optional HTTPS character downloads.
 - `src/ui/` contains the multiplayer screens, HUD and in-game asset loaders. The translations are in [`src/common/strings.inc`](src/common/strings.inc).
 - `src/proxy/` contains the DXGI loader. `src/bot/` contains the command-line test host and client.
 - `tests/` contains the CTest suites. `re/` contains analysis scripts.

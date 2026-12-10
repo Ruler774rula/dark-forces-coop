@@ -11,7 +11,7 @@
 namespace df::net {
 inline constexpr std::size_t kMaxPlayers = 8, kMaxEnemies = 48, kMaxElevators = 64;
 inline constexpr std::size_t kMaxPacket = 1536, kMaxName = 32, kMaxChat = 160;
-// The mod release (0.3.1 -> 301). Packets from any other release are ignored.
+// The mod release (0.4.0 -> 400). Packets from any other release are ignored.
 inline constexpr std::uint16_t kProtocolVersion = DF_VERSION_CODE;
 inline constexpr std::uint16_t kGamePort = 27015, kDiscoveryPort = 27016;
 inline constexpr std::uint8_t kHostId = 0, kNoPlayer = 255;
@@ -83,10 +83,15 @@ struct Rules {
     bool cutscenes{true}; // the shipped campaign's, skipped only when every viewer asks
     bool operator==(const Rules&) const = default;
 };
+// Names a character the player installed themselves (the first bytes of the WAX file's SHA-256).
+// Zero means one of the game's own characters. The mod never ships or transfers these files:
+// a player without the very same file simply sees the stock character in `sprite` instead.
+using CharacterId = std::uint64_t;
 struct Identity {
     std::string name{"Player"};
-    std::uint8_t sprite{};
+    std::uint8_t sprite{}; // the stock character, also the stand-in for `character`
     Color color{79, 212, 226};
+    CharacterId character{};
 };
 struct DiscoveryPing { std::uint32_t nonce{}; };
 struct DiscoveryPong {

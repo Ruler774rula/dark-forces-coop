@@ -8,7 +8,8 @@ INSTALL OR UPDATE
    choose Manage > Browse local files.
 3. Extract dxgi.dll and df_coop.dll into that folder, next to
    khonsu_Shipping_Steam_x64.exe. When updating this mod, replace both of
-   its DLLs. You can keep df_coop.ini and your df_maps folder.
+   its DLLs. You can keep df_coop.ini and your df_maps and df_characters
+   folders.
 4. Launch the game from Steam and select Multiplayer from the main menu.
    F9 or Insert opens the co-op quick menu.
 
@@ -31,11 +32,19 @@ Put .gob files in df_maps inside the game folder. The host can select
 them under Custom maps in the mission dropdown. Guests can download
 missing maps from the lobby. A Steam launch option is unnecessary.
 
+EXTRA CHARACTERS
+
+In the lobby, click Download under the character selector to fetch the
+optional pack of 124 Star Wars characters (~10 MB) into df_characters, or
+copy compatible .wax files there yourself. Other players see your extra
+character only when they also have the exact same file.
+
 UNINSTALL
 
 Close the game and remove dxgi.dll and df_coop.dll from the game folder.
 Remove df_coop.ini and df_coop.log if you want to delete the mod's saved
-settings and logs. Custom maps are stored separately in df_maps.
+settings and logs. Custom maps and extra characters are stored separately
+in df_maps and df_characters.
 
 Project and support
 https://github.com/Ruler774rula/dark-forces-coop
