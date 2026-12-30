@@ -1,0 +1,66 @@
+STAR WARS: DARK FORCES REMASTER LAN CO-OP
+Version 0.7.0 - Installation guide for Steam on Windows x64
+
+INSTALL OR UPDATE
+
+1. Close the game and run DarkForcesCoop_Setup.exe.
+2. Choose a language: English, Spanish, French, German or Italian.
+3. Follow the wizard. It detects your Steam game folder and lets you
+   choose the components: the LAN co-op mod and the two custom co-op maps.
+4. Click Install, then Finish.
+
+The installer does not modify any original game files or GOB archives.
+
+MANUAL INSTALLATION FROM DarkForcesCoop_Full_Pack.zip
+
+1. Close the game.
+2. In your Steam Library, right-click STAR WARS: Dark Forces Remaster and
+   choose Manage > Browse local files.
+3. Copy dxgi.dll and df_coop.dll from mod_coop into that folder, next to
+   khonsu_Shipping_Steam_x64.exe. When updating this mod, replace both of
+   its DLLs. You can keep df_coop.ini and your df_maps and df_characters
+   folders.
+4. Copy HOTHBASE.gob and DTHSTAR.gob from df_maps into the game's df_maps
+   folder to add both co-op maps. Create the folder if needed.
+5. Launch the game from Steam and select Multiplayer from the main menu.
+   F9 or Insert opens the co-op quick menu.
+
+PLAY ON LAN
+
+1. Everyone must install the same release of the mod.
+2. One player selects Host game to open the lobby, then picks a mission.
+3. Other players select Join game, choose the lobby from the LAN list or
+   enter the host's local IPv4 address, then mark themselves ready.
+4. The host selects Start game. Press Enter at the end of a mission to
+   vote to continue.
+
+The default game port is UDP 27015. LAN discovery uses UDP 27016.
+Custom map downloads use TCP on the game port, 27015 by default.
+If Windows Firewall asks, allow the game on your private network.
+
+CUSTOM MAPS
+
+Put .gob files in df_maps inside the game folder. The host can select
+them under Custom maps in the mission dropdown. Guests can download
+missing maps directly from the host in the lobby. A Steam launch option
+is unnecessary.
+
+CUSTOM CHARACTERS
+
+Place any compatible .wax sprite files you own or create in the
+df_characters folder inside the game directory. Other players see your
+custom character only when they also have the same file locally.
+
+UNINSTALL
+
+Close the game. In Windows, open Settings > Apps > Installed apps and
+uninstall Dark Forces Remaster Co-op. You can also run Setup again and
+choose Remove the mod. Both remove dxgi.dll and df_coop.dll while keeping
+your maps, characters and settings in df_maps, df_characters and
+df_coop.ini.
+
+After a manual installation, delete dxgi.dll and df_coop.dll from the
+game folder.
+
+Project and source code
+https://github.com/Ruler774rula/dark-forces-coop

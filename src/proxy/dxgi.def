@@ -1,0 +1,22 @@
+LIBRARY dxgi
+EXPORTS
+    ApplyCompatResolutionQuirking=proxy_1 @1
+    CompatString=proxy_2 @2
+    CompatValue=proxy_3 @3
+    DXGIDumpJournal=proxy_4 @4
+    PIXBeginCapture=proxy_5 @5
+    PIXEndCapture=proxy_6 @6
+    PIXGetCaptureState=proxy_7 @7
+    SetAppCompatStringPointer=proxy_8 @8
+    proxy_9 @9 NONAME
+    CreateDXGIFactory=proxy_10 @10
+    CreateDXGIFactory1=proxy_11 @11
+    CreateDXGIFactory2=proxy_12 @12
+    DXGID3D10CreateDevice=proxy_13 @13
+    DXGID3D10CreateLayeredDevice=proxy_14 @14
+    DXGID3D10GetLayeredDeviceSize=proxy_15 @15
+    DXGID3D10RegisterLayers=proxy_16 @16
+    DXGIDeclareAdapterRemovalSupport=proxy_17 @17
+    DXGIDisableVBlankVirtualization=proxy_18 @18
+    DXGIGetDebugInterface1=proxy_19 @19
+    DXGIReportAdapterConfiguration=proxy_20 @20
