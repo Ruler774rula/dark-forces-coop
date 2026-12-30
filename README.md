@@ -36,13 +36,13 @@ Both maps are complete missions with their own progression, objectives, keys, an
 
 The Empire has cut off the evacuation corridor. Fight your way across the outer snow trenches under advancing AT-ATs, reroute fleet codes through Echo Base's command and server rooms, venture into the ice caves for the blue key, and hold the main hangar through three Imperial waves before the freighter lifts off.
 
-| Echo Base Hangar | Imperial Walkers & Snow Plains |
+| Echo Base Hangar | DF.9 Turret & Imperial Walkers |
 | :---: | :---: |
-| [![The freighter docked inside Echo Base hangar](docs/screenshots/33_map_escape_from_hoth.png)](docs/screenshots/33_map_escape_from_hoth.png) | [![Imperial AT-AT walkers advancing across the Hoth snow plains](docs/screenshots/39_hoth_walkers.png)](docs/screenshots/39_hoth_walkers.png) |
+| [![The freighter docked inside Echo Base hangar](docs/screenshots/33_map_escape_from_hoth.png)](docs/screenshots/33_map_escape_from_hoth.png) | [![DF.9 turret emplacement and advancing Imperial AT-AT walkers](docs/screenshots/39_hoth_walkers.png)](docs/screenshots/39_hoth_walkers.png) |
 | **Echo Base Command & Servers** | **Outer Trench Defense** |
 | [![Echo Base server and tactical display corridor](docs/screenshots/40_hoth_server_room.png)](docs/screenshots/40_hoth_server_room.png) | [![Engaging a Stormtrooper in the outer snow trenches](docs/screenshots/41_hoth_trench_defense.png)](docs/screenshots/41_hoth_trench_defense.png) |
-| **Echo Base Medical Bay** | **Wampa Encounter** |
-| [![Echo Base medical bay with bacta tank](docs/screenshots/42_hoth_medbay.png)](docs/screenshots/42_hoth_medbay.png) | [![Facing the Hoth Wampa and Imperial troops](docs/screenshots/43_hoth_wampa.png)](docs/screenshots/43_hoth_wampa.png) |
+| **Echo Base Medical Bay** | **North Hangar Gate Defense** |
+| [![Echo Base medical bay with bacta tank](docs/screenshots/42_hoth_medbay.png)](docs/screenshots/42_hoth_medbay.png) | [![Imperial assault at the Echo Base north hangar gate](docs/screenshots/43_hoth_hangar_gate.png)](docs/screenshots/43_hoth_hangar_gate.png) |
 
 ### The Last Clearance (`DTHSTAR`)
 
@@ -53,6 +53,8 @@ A tractor beam has locked your freighter inside Dock 94. Work your way through t
 | [![Freighter held inside Dock 94 next to the hangar shield](docs/screenshots/34_map_the_last_clearance.png)](docs/screenshots/34_map_the_last_clearance.png) | [![Catwalks surrounding the tractor beam power shaft](docs/screenshots/35_dthstar_tractor_beam.png)](docs/screenshots/35_dthstar_tractor_beam.png) |
 | **Chasm Bridge** | **Imperial Conference Room** |
 | [![Elevated bridge spanning the illuminated Death Star chasm](docs/screenshots/36_dthstar_chasm_bridge.png)](docs/screenshots/36_dthstar_chasm_bridge.png) | [![Circular Imperial conference table and bay windows](docs/screenshots/37_dthstar_conference_room.png)](docs/screenshots/37_dthstar_conference_room.png) |
+| **Detention Control Room** | **Detention Cell Corridor** |
+| [![Imperial detention block control consoles and guards](docs/screenshots/38_dthstar_control_room.png)](docs/screenshots/38_dthstar_control_room.png) | [![Stormtrooper guarding the Death Star detention block corridor](docs/screenshots/44_dthstar_detention_block.png)](docs/screenshots/44_dthstar_detention_block.png) |
 
 ---
 
